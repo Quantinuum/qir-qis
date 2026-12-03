@@ -176,3 +176,49 @@ jobs:
         run: cargo binstall --no-confirm --force cargo-audit
       - name: Audit Rust dependencies
         run: make audit
+
+  queue-test:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install hugrenv LLVM
+        uses: Quantinuum/hugrverse-env/install-hugrenv-action@v1.1.1
+        with:
+          packages: "llvm"
+      - name: Configure linker flags
+        run: |
+          llvm_root="${LLVM_SYS_211_PREFIX}"
+          echo "LLVM_CONFIG_PATH=${llvm_root}/bin/llvm-config" >>"$GITHUB_ENV"
+          echo "CC=${llvm_root}/bin/clang" >>"$GITHUB_ENV"
+          echo "CXX=${llvm_root}/bin/clang++" >>"$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${llvm_root}/bin/clang" >>"$GITHUB_ENV"
+          echo "RUSTFLAGS=-D warnings -C link-arg=-fuse-ld=lld" >>"$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-rust-${{ runner.os }}-${{ env.LLVM_RUST_CACHE_FAMILY }}
+          save-if: "false"
+      - name: Test merged changes with the committed lockfile
+        run: cargo nextest run --locked --lib --all-features
+
+  required-tests:
+    name: Required tests
+    if: always()
+    needs: [test, queue-test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check test result
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TEST_RESULT: ${{ needs.test.result }}
+          QUEUE_TEST_RESULT: ${{ needs.queue-test.result }}
+        run: |
+          if [ "$EVENT_NAME" = merge_group ]; then
+            test "$QUEUE_TEST_RESULT" = success
+          else
+            test "$PR_TEST_RESULT" = success
+          fi
