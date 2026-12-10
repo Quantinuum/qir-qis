@@ -771,6 +771,37 @@ entry:
 }
 
 #[test]
+fn entry_musttail_rejects_result_array_output_in_helpers() {
+    let ll = qir(
+        r"entry:
+  %q = call ptr @__quantum__rt__qubit_allocate(ptr null)
+  call void @__quantum__qis__mz__body(ptr %q, ptr null)
+  call void @__quantum__rt__qubit_release(ptr %q)
+  %value = musttail call i64 @helper()
+  ret i64 %value",
+        r"declare ptr @__quantum__rt__qubit_allocate(ptr)
+declare void @__quantum__rt__qubit_release(ptr)
+define i64 @helper() {
+entry:
+  %results = alloca [1 x ptr]
+  store ptr null, ptr %results
+  call void @__quantum__rt__result_array_record_output(i64 1, ptr %results, ptr @tag)
+  ret i64 0
+}",
+        false,
+        true,
+    )
+    .replace(
+        "\"dynamic_qubit_management\", i1 false",
+        "\"dynamic_qubit_management\", i1 true",
+    );
+    assert_rejected(
+        &ll,
+        "Output recording and initialization are only supported in the entry point: __quantum__rt__result_array_record_output",
+    );
+}
+
+#[test]
 fn musttail_helpers_preserve_static_result_lifetimes() {
     let ll = qir(
         r"entry:
