@@ -974,6 +974,7 @@ fn unmeasured_entry_results_keep_the_translation_error() {
         for exit in [
             "ret i64 0",
             "br i1 true, label %yes, label %no\nyes:\n ret i64 0\nno:\n ret i64 0",
+            "call void @__quantum__qis__mz__body(ptr null, ptr null)\n unreachable",
         ] {
             let ll = qir(&format!("entry:\n {operation}\n {exit}"), "", false, false);
             let bc = qir_ll_to_bc(&ll).unwrap();

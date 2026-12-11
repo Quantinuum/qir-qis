@@ -1465,13 +1465,6 @@ fn entry_results_are_ssa_safe(
     {
         return Err("Expected measurement handle".into());
     }
-    if blocks
-        .last()
-        .and_then(|block| block.get_terminator())
-        .is_none_or(|instruction| instruction.get_opcode() != InstructionOpcode::Return)
-    {
-        return Ok(false);
-    }
     for (block, next) in blocks.iter().zip(blocks.iter().skip(1)) {
         let Some(terminator) = block.get_terminator() else {
             return Ok(false);
@@ -1501,7 +1494,11 @@ fn entry_results_are_ssa_safe(
             | ResultOp::ArrayOutput => {}
         }
     }
-    Ok(!overwritten && !pending.values().any(|pending| *pending))
+    let returns = blocks
+        .last()
+        .and_then(|block| block.get_terminator())
+        .is_some_and(|instruction| instruction.get_opcode() == InstructionOpcode::Return);
+    Ok(returns && !overwritten && !pending.values().any(|pending| *pending))
 }
 
 pub struct LocalResultSlots<'ctx> {
