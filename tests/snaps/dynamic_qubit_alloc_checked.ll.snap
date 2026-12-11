@@ -1,6 +1,6 @@
 ---
 source: src/convert.rs
-assertion_line: 1970
+assertion_line: 3014
 expression: qis_text.to_string()
 ---
 ; ModuleID = 'qis_module'
@@ -16,32 +16,32 @@ define noundef i64 @___user_qir_Entry_Point_Name() local_unnamed_addr {
 entry:
   %qalloc.i = tail call i64 @___qalloc()
   %is_fail.i = icmp eq i64 %qalloc.i, -1
-  br i1 %is_fail.i, label %done, label %alloc_ok
+  br i1 %is_fail.i, label %qir_qis.clear_static_results.exit, label %qir_qis.result_read.exit
 
-alloc_ok:                                         ; preds = %entry
+qir_qis.result_read.exit:                         ; preds = %entry
   tail call void @___rxy(i64 %qalloc.i, double 0x400921FB54442D18, double 0.000000e+00)
   %meas = tail call i64 @___lazy_measure(i64 %qalloc.i)
-  %bool = tail call i1 @___read_future_bool(i64 %meas)
+  %bool.i = tail call i1 @___read_future_bool(i64 %meas)
   tail call void @___dec_future_refcount(i64 %meas)
-  tail call void @print_bool(ptr nonnull @res_qcheck0, i64 19, i1 %bool)
+  tail call void @print_bool(ptr nonnull @res_qcheck0, i64 19, i1 %bool.i)
   %is_null.i = icmp eq i64 %qalloc.i, 0
-  br i1 %is_null.i, label %done, label %body.i
+  br i1 %is_null.i, label %qir_qis.clear_static_results.exit, label %body.i
 
-body.i:                                           ; preds = %alloc_ok
+body.i:                                           ; preds = %qir_qis.result_read.exit
   tail call void @___qfree(i64 %qalloc.i)
-  br label %done
+  br label %qir_qis.clear_static_results.exit
 
-done:                                             ; preds = %body.i, %alloc_ok, %entry
+qir_qis.clear_static_results.exit:                ; preds = %body.i, %qir_qis.result_read.exit, %entry
   ret i64 0
 }
+
+declare void @___dec_future_refcount(i64) local_unnamed_addr
 
 declare i64 @___qalloc() local_unnamed_addr
 
 declare i64 @___lazy_measure(i64) local_unnamed_addr
 
 declare i1 @___read_future_bool(i64) local_unnamed_addr
-
-declare void @___dec_future_refcount(i64) local_unnamed_addr
 
 declare void @print_bool(ptr, i64, i1) local_unnamed_addr
 

@@ -1,6 +1,6 @@
 ---
 source: src/convert.rs
-assertion_line: 2701
+assertion_line: 3014
 expression: qis_text.to_string()
 ---
 ; ModuleID = 'qis_module'
@@ -19,13 +19,13 @@ define range(i64 0, 2) i64 @___user_qir_main() local_unnamed_addr {
 entry:
   %qalloc.i = tail call i64 @___qalloc()
   %is_fail.i = icmp eq i64 %qalloc.i, -1
-  br i1 %is_fail.i, label %qalloc_fail.i, label %qir_qis.init_qubit.exit
+  br i1 %is_fail.i, label %qalloc_fail.i, label %qir_qis.result_read.exit
 
 qalloc_fail.i:                                    ; preds = %entry
   tail call void @panic(i32 1001, ptr nonnull @e_qalloc_fail)
   unreachable
 
-qir_qis.init_qubit.exit:                          ; preds = %entry
+qir_qis.result_read.exit:                         ; preds = %entry
   tail call void @___reset(i64 %qalloc.i)
   store i64 %qalloc.i, ptr @qis_qs.0, align 8
   tail call void @___rxy(i64 %qalloc.i, double 0x3FF921FB54442D18, double 0xBFF921FB54442D18)
@@ -33,17 +33,17 @@ qir_qis.init_qubit.exit:                          ; preds = %entry
   tail call void @___rz(i64 %qbit.i4.i, double 0x400921FB54442D18)
   %qbit = load i64, ptr @qis_qs.0, align 8
   %meas = tail call i64 @___lazy_measure(i64 %qbit)
-  %bool = tail call i1 @___read_future_bool(i64 %meas)
+  %bool.i = tail call i1 @___read_future_bool(i64 %meas)
   tail call void @___dec_future_refcount(i64 %meas)
-  br i1 %bool, label %common.ret, label %exit
+  br i1 %bool.i, label %common.ret, label %qir_qis.clear_static_results.exit28
 
-common.ret:                                       ; preds = %exit, %qir_qis.init_qubit.exit
-  %common.ret.op = phi i64 [ 0, %exit ], [ 1, %qir_qis.init_qubit.exit ]
-  %qbit2 = load i64, ptr @qis_qs.0, align 8
-  tail call void @___qfree(i64 %qbit2)
+common.ret:                                       ; preds = %qir_qis.clear_static_results.exit28, %qir_qis.result_read.exit
+  %common.ret.op = phi i64 [ 0, %qir_qis.clear_static_results.exit28 ], [ 1, %qir_qis.result_read.exit ]
+  %qbit5 = load i64, ptr @qis_qs.0, align 8
+  tail call void @___qfree(i64 %qbit5)
   ret i64 %common.ret.op
 
-exit:                                             ; preds = %qir_qis.init_qubit.exit
+qir_qis.clear_static_results.exit28:              ; preds = %qir_qis.result_read.exit
   tail call void @print_bool(ptr nonnull @res_0, i64 13, i1 false)
   br label %common.ret
 }
@@ -68,11 +68,11 @@ load_qubit_invalid:                               ; preds = %entry
   unreachable
 }
 
+declare void @___dec_future_refcount(i64) local_unnamed_addr
+
 declare i64 @___lazy_measure(i64) local_unnamed_addr
 
 declare i1 @___read_future_bool(i64) local_unnamed_addr
-
-declare void @___dec_future_refcount(i64) local_unnamed_addr
 
 declare void @print_bool(ptr, i64, i1) local_unnamed_addr
 
