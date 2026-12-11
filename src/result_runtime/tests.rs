@@ -123,6 +123,9 @@ extern "C" fn runtime_panic(code: u32, message: *const u8) {
 }
 extern "C" fn noop_qubit(_: u64) {}
 extern "C" fn release_qubit(_: u64) {
+    reenter_once();
+}
+fn reenter_once() {
     let entry = RUNTIME.with_borrow_mut(|rt| {
         if std::mem::take(&mut rt.reenter_on_qubit_release) {
             rt.entry
@@ -139,7 +142,9 @@ extern "C" fn setup(_: u64) {}
 extern "C" fn teardown() -> u64 {
     0
 }
-extern "C" fn rxy(_: u64, _: f64, _: f64) {}
+extern "C" fn rxy(_: u64, _: f64, _: f64) {
+    reenter_once();
+}
 extern "C" fn rz(_: u64, _: f64) {}
 extern "C" fn rzz(_: u64, _: u64, _: f64) {}
 fn label(ptr: *const u8, len: u64) -> String {
@@ -683,6 +688,80 @@ declare void @__quantum__rt__qubit_release(ptr)",
             ]
         );
         assert_eq!((rt.reads, rt.decrements), (2, 2));
+    }
+}
+
+#[test]
+fn static_qubit_reentry_preserves_cached_scalar_result() {
+    let ll = qir(
+        r"entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  %value = call i1 @__quantum__rt__read_result(ptr null)
+  call void @__quantum__qis__h__body(ptr null)
+  br i1 %value, label %out, label %skip
+out:
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  ret i64 0
+skip:
+  ret i64 0",
+        "declare void @__quantum__qis__h__body(ptr)",
+        false,
+        false,
+    )
+    .replace(
+        "\"required_num_qubits\"=\"2\"",
+        "\"required_num_qubits\"=\"1\"",
+    );
+    for level in [0, 2] {
+        let rt = execute_inner(&ll, level, None, 0, true, true);
+        assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
+        assert_eq!((rt.reads, rt.decrements), (2, 2));
+    }
+}
+
+fn unread_static_measurements(count: u32, musttail: bool) -> String {
+    let mut body = String::from("entry:\n");
+    let helpers = if musttail {
+        body.push_str("  %q = call ptr @__quantum__rt__qubit_allocate(ptr null)\n");
+        "declare ptr @__quantum__rt__qubit_allocate(ptr)\ndeclare void @__quantum__rt__qubit_release(ptr)\ndefine i64 @helper() { ret i64 0 }"
+    } else {
+        ""
+    };
+    let qubit = if musttail { "%q" } else { "null" };
+    for id in 0..count {
+        writeln!(
+            body,
+            "  call void @__quantum__qis__mz__body(ptr {qubit}, ptr inttoptr (i64 {id} to ptr))"
+        )
+        .unwrap();
+    }
+    if musttail {
+        body.push_str("  call void @__quantum__rt__qubit_release(ptr %q)\n  %value = musttail call i64 @helper()\n  ret i64 %value");
+    } else {
+        body.push_str("  ret i64 0");
+    }
+    qir(&body, helpers, false, false)
+        .replace(
+            "\"required_num_results\"=\"2\"",
+            &format!("\"required_num_results\"=\"{count}\""),
+        )
+        .replace(
+            "\"dynamic_qubit_management\", i1 false",
+            &format!("\"dynamic_qubit_management\", i1 {musttail}"),
+        )
+}
+
+#[test]
+fn local_result_tables_use_heap_above_stack_budget() {
+    for musttail in [false, true] {
+        for (count, allocations) in [
+            (super::STACK_RESULT_SLOTS, 0),
+            (super::STACK_RESULT_SLOTS + 1, 1),
+        ] {
+            let rt = execute(&unread_static_measurements(count, musttail), 0, None, 0);
+            assert_eq!((rt.allocated, rt.freed), (allocations, allocations));
+            assert_eq!((rt.reads, rt.decrements), (0, count as usize));
+        }
     }
 }
 
@@ -1398,6 +1477,15 @@ fn malformed_runtime_symbols_fail_validation_and_direct_translation() {
 fn allocation_failure_without_error_pointer_terminates_after_rollback() {
     const ENV: &str = "QIR_QIS_RESULT_PANIC_CASE";
     if let Ok(case) = std::env::var(ENV) {
+        if case == "static_table" {
+            execute(
+                &unread_static_measurements(super::STACK_RESULT_SLOTS + 1, false),
+                0,
+                Some(0),
+                0,
+            );
+            panic!("failed static table allocation returned");
+        }
         let (body, dynamic, fail_after) = match case.as_str() {
             "scalar" => (
                 "entry:\n %r = call ptr @__quantum__rt__result_allocate(ptr null)\n ret i64 0",
@@ -1431,7 +1519,7 @@ fn allocation_failure_without_error_pointer_terminates_after_rollback() {
         execute(&ll, 0, fail_after, 0);
         panic!("runtime error path returned");
     }
-    for case in ["scalar", "bulk", "bounds", "empty_bounds"] {
+    for case in ["scalar", "bulk", "static_table", "bounds", "empty_bounds"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "result_runtime::tests::allocation_failure_without_error_pointer_terminates_after_rollback", "--nocapture"])
             .env(ENV, case).output().unwrap();

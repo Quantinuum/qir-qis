@@ -1510,6 +1510,60 @@ pub struct LocalResultSlots<'ctx> {
     ids: Vec<u64>,
 }
 
+// At most 4 KiB of result slots on the supported 64-bit targets.
+const STACK_RESULT_SLOTS: u32 = 256;
+
+fn allocate_local_result_table<'ctx>(
+    ctx: &'ctx Context,
+    module: &Module<'ctx>,
+    builder: &Builder<'ctx>,
+    size: inkwell::values::IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let ptr = ctx.ptr_type(AddressSpace::default());
+    let ty = ptr.fn_type(&[ctx.i64_type().into()], false);
+    let allocate = module.add_function(
+        "qir_qis.allocate_static_results",
+        ty,
+        Some(Linkage::Private),
+    );
+    let b = ctx.create_builder();
+    let entry = ctx.append_basic_block(allocate, "entry");
+    let failure = ctx.append_basic_block(allocate, "failure");
+    let success = ctx.append_basic_block(allocate, "success");
+    b.position_at_end(entry);
+    let heap = get_or_create_function(module, "heap_alloc", ty);
+    let size_arg = allocate.get_first_param().ok_or("Missing table size")?;
+    let table = b
+        .build_call(heap, &[size_arg.into()], "table")
+        .map_err(|e| e.to_string())?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("Missing result table pointer")?
+        .into_pointer_value();
+    let failed = b
+        .build_is_null(table, "failed")
+        .map_err(|e| e.to_string())?;
+    b.build_conditional_branch(failed, failure, success)
+        .map_err(|e| e.to_string())?;
+    b.position_at_end(failure);
+    b.build_call(
+        report_allocation_failure(ctx, module),
+        &[ptr.const_null().into()],
+        "",
+    )
+    .map_err(|e| e.to_string())?;
+    b.build_unreachable().map_err(|e| e.to_string())?;
+    b.position_at_end(success);
+    b.build_return(Some(&table)).map_err(|e| e.to_string())?;
+    Ok(builder
+        .build_call(allocate, &[size.into()], "static_results")
+        .map_err(|e| e.to_string())?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("Missing result table pointer")?
+        .into_pointer_value())
+}
+
 impl<'ctx> LocalResultSlots<'ctx> {
     pub fn slot(
         &self,
@@ -1537,6 +1591,10 @@ impl<'ctx> LocalResultSlots<'ctx> {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep result table selection, allocation and matching cleanup together"
+)]
 pub fn initialize_static_results<'ctx>(
     ctx: &'ctx Context,
     module: &Module<'ctx>,
@@ -1548,23 +1606,26 @@ pub fn initialize_static_results<'ctx>(
     }
     let mut count = u32::try_from(get_required_num_results(entry)?).map_err(|e| e.to_string())?;
     let blocks = entry.get_basic_blocks();
-    let mut local_ids = None;
-    if !allows_computed_static_result_ids(module, entry, false) {
+    let local_ids = if allows_computed_static_result_ids(module, entry, false) {
+        None
+    } else {
         let calls = entry_scalar_result_calls(&blocks)?;
         if entry_results_are_ssa_safe(&blocks, &calls)? {
             return Ok(None);
         }
-        if flags.dynamic_qubit_management {
-            // Dynamic qubit entries can overlap. Keep their scalar results
-            // invocation-local, with space only for the IDs they reference.
-            let mut ids: Vec<_> = calls.into_iter().map(|(_, id)| id).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            count = u32::try_from(ids.len()).map_err(|e| e.to_string())?;
-            local_ids = Some(ids);
-        }
-    }
+        // Entry-only scalar results belong to the invocation, even when
+        // other resources (such as static qubits) use shared storage.
+        let mut ids: Vec<_> = calls.into_iter().map(|(_, id)| id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        count = u32::try_from(ids.len()).map_err(|e| e.to_string())?;
+        Some(ids)
+    };
     let ty = get_dynamic_result_slot_type(ctx).array_type(count);
+    let size = ty
+        .size_of()
+        .ok_or("Static result table must have a sized LLVM type")?;
+    let heap_backed = local_ids.is_some() && count > STACK_RESULT_SLOTS;
     let b = ctx.create_builder();
     let ptr = ctx.ptr_type(AddressSpace::default());
     let first = entry
@@ -1573,8 +1634,12 @@ pub fn initialize_static_results<'ctx>(
         .ok_or("Missing entry instructions")?;
     let table = if local_ids.is_some() {
         b.position_before(&first);
-        b.build_alloca(ty, "static_results")
-            .map_err(|e| e.to_string())?
+        if heap_backed {
+            allocate_local_result_table(ctx, module, &b, size)?
+        } else {
+            b.build_alloca(ty, "static_results")
+                .map_err(|e| e.to_string())?
+        }
     } else {
         let global = module.add_global(ty, None, STATIC_RESULTS);
         global.set_linkage(Linkage::Private);
@@ -1598,14 +1663,8 @@ pub fn initialize_static_results<'ctx>(
     }
     // An aggregate zero store expands into hundreds of thousands of scalar
     // stores in downstream -O0 codegen at the static-result resource limit.
-    b.build_memset(
-        table,
-        1,
-        ctx.i8_type().const_zero(),
-        ty.size_of()
-            .ok_or("Static result table must have a sized LLVM type")?,
-    )
-    .map_err(|e| e.to_string())?;
+    b.build_memset(table, 1, ctx.i8_type().const_zero(), size)
+        .map_err(|e| e.to_string())?;
     if let Some(initialize) = initialize {
         b.build_return(None).map_err(|e| e.to_string())?;
         b.position_before(&first);
@@ -1641,6 +1700,15 @@ pub fn initialize_static_results<'ctx>(
             Ok(())
         },
     )?;
+    if heap_backed {
+        let free = get_or_create_function(
+            module,
+            "heap_free",
+            ctx.void_type().fn_type(&[ptr.into()], false),
+        );
+        b.build_call(free, &[cleanup_table.into()], "")
+            .map_err(|e| e.to_string())?;
+    }
     b.build_return(None).map_err(|e| e.to_string())?;
     let cleanup_arg = local_ids.as_ref().map(|_| table.into());
     insert_static_result_cleanup(module, entry, &b, cleanup, cleanup_arg.as_slice())?;
