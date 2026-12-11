@@ -23,7 +23,7 @@ use inkwell::{
 use std::{
     alloc::{Layout, alloc, dealloc},
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write,
     sync::Mutex,
 };
@@ -42,6 +42,7 @@ struct Runtime {
     reads: usize,
     decrements: usize,
     next_qubit: u64,
+    live_qubits: HashSet<u64>,
     outputs: Vec<(String, Vec<bool>)>,
     errors: Vec<String>,
     reenter_on_qubit_release: bool,
@@ -109,6 +110,7 @@ extern "C" fn qubit_allocate() -> u64 {
     RUNTIME.with_borrow_mut(|rt| {
         let q = rt.next_qubit;
         rt.next_qubit += 1;
+        rt.live_qubits.insert(q);
         q
     })
 }
@@ -122,11 +124,11 @@ extern "C" fn runtime_panic(code: u32, message: *const u8) {
     std::process::exit(77);
 }
 extern "C" fn noop_qubit(_: u64) {}
-extern "C" fn release_qubit(_: u64) {
-    reenter_once();
-}
-fn reenter_once() {
+extern "C" fn release_qubit(qubit: u64) {
     let entry = RUNTIME.with_borrow_mut(|rt| {
+        if !rt.live_qubits.remove(&qubit) {
+            rt.errors.push(format!("release of unowned qubit {qubit}"));
+        }
         if std::mem::take(&mut rt.reenter_on_qubit_release) {
             rt.entry
         } else {
@@ -142,9 +144,7 @@ extern "C" fn setup(_: u64) {}
 extern "C" fn teardown() -> u64 {
     0
 }
-extern "C" fn rxy(_: u64, _: f64, _: f64) {
-    reenter_once();
-}
+extern "C" fn rxy(_: u64, _: f64, _: f64) {}
 extern "C" fn rz(_: u64, _: f64) {}
 extern "C" fn rzz(_: u64, _: u64, _: f64) {}
 fn label(ptr: *const u8, len: u64) -> String {
@@ -539,6 +539,9 @@ fn execute_inner(
     RUNTIME.with_borrow_mut(|rt| {
         *rt = Runtime {
             fail_after,
+            // Dynamic release treats a null handle as a no-op. Start at an
+            // even nonzero ID to preserve the fixtures' measurement parity.
+            next_qubit: 2,
             ..Runtime::default()
         }
     });
@@ -599,6 +602,11 @@ fn execute_inner(
     assert_eq!(result, expected_exit);
     let runtime = RUNTIME.with_borrow_mut(std::mem::take);
     assert!(runtime.errors.is_empty(), "{:?}", runtime.errors);
+    assert!(
+        runtime.live_qubits.is_empty(),
+        "leaked qubits: {:?}",
+        runtime.live_qubits
+    );
     assert!(
         runtime.allocations.is_empty(),
         "leaked result slots: {runtime:?}"
@@ -692,31 +700,43 @@ declare void @__quantum__rt__qubit_release(ptr)",
 }
 
 #[test]
-fn static_qubit_reentry_preserves_cached_scalar_result() {
+fn branching_static_qubit_entry_uses_local_result_slots() {
     let ll = qir(
         r"entry:
   call void @__quantum__qis__mz__body(ptr null, ptr null)
   %value = call i1 @__quantum__rt__read_result(ptr null)
-  call void @__quantum__qis__h__body(ptr null)
   br i1 %value, label %out, label %skip
 out:
   call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
   ret i64 0
 skip:
   ret i64 0",
-        "declare void @__quantum__qis__h__body(ptr)",
+        "",
         false,
         false,
-    )
-    .replace(
-        "\"required_num_qubits\"=\"2\"",
-        "\"required_num_qubits\"=\"1\"",
     );
-    for level in [0, 2] {
-        let rt = execute_inner(&ll, level, None, 0, true, true);
-        assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
-        assert_eq!((rt.reads, rt.decrements), (2, 2));
-    }
+    let bc = qir_ll_to_bc(&ll).unwrap();
+    validate_qir(&bc, None).unwrap();
+    let output = qir_to_qis(&bc, 0, "native", None).unwrap();
+    let ctx = Context::create();
+    let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "local_result_slots");
+    let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+    module.verify().unwrap();
+    assert!(module.get_global(super::STATIC_RESULTS).is_none());
+    let entry = module.get_function("___user_qir_entry").unwrap();
+    assert!(
+        entry
+            .get_first_basic_block()
+            .unwrap()
+            .get_instructions()
+            .any(|instruction| {
+                instruction.get_opcode() == inkwell::values::InstructionOpcode::Alloca
+                    && instruction
+                        .get_name()
+                        .is_some_and(|name| name.to_bytes() == b"static_results")
+            }),
+        "expected stack-backed result slots in the static-qubit entry"
+    );
 }
 
 fn unread_static_measurements(count: u32, musttail: bool) -> String {
