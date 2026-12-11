@@ -117,7 +117,7 @@ impl ResultOp {
         Some(format!("{name} requires {requirement}"))
     }
 
-    const fn result_operand(self) -> Option<u32> {
+    pub(crate) const fn result_operand(self) -> Option<u32> {
         match self {
             Self::Read | Self::Output => Some(0),
             Self::Measure | Self::MeasureAlias | Self::MeasureReset => Some(1),
@@ -1407,13 +1407,12 @@ fn helpers_use_results(module: &Module<'_>, entry: FunctionValue<'_>) -> bool {
         })
 }
 
-/// The lexical cache is safe only along a straight-line chain in block order,
-/// with every future read before overwrite or return. Other cases use slots.
-fn entry_results_are_ssa_safe(entry: FunctionValue<'_>) -> Result<bool, String> {
-    use inkwell::values::{BasicValueEnum, InstructionOpcode, Operand};
+fn entry_scalar_result_calls(
+    blocks: &[inkwell::basic_block::BasicBlock<'_>],
+) -> Result<Vec<(ResultOp, u64)>, String> {
+    use inkwell::values::{BasicValueEnum, Operand};
 
-    let blocks = entry.get_basic_blocks();
-    let calls = blocks
+    blocks
         .iter()
         .flat_map(|block| block.get_instructions())
         .filter_map(|instruction| {
@@ -1436,7 +1435,17 @@ fn entry_results_are_ssa_safe(entry: FunctionValue<'_>) -> Result<bool, String> 
                     .map(|id| (op, id)),
             )
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect()
+}
+
+/// Lexical SSA is safe along a straight-line chain with no pending futures
+/// at overwrite or return.
+fn entry_results_are_ssa_safe(
+    blocks: &[inkwell::basic_block::BasicBlock<'_>],
+    calls: &[(ResultOp, u64)],
+) -> Result<bool, String> {
+    use inkwell::values::{InstructionOpcode, Operand};
+
     if calls.is_empty() {
         return Ok(true);
     }
@@ -1477,7 +1486,7 @@ fn entry_results_are_ssa_safe(entry: FunctionValue<'_>) -> Result<bool, String> 
 
     let mut pending = HashMap::new();
     let mut overwritten = false;
-    for (op, id) in calls {
+    for &(op, id) in calls {
         match op {
             ResultOp::Measure | ResultOp::MeasureAlias | ResultOp::MeasureReset => {
                 overwritten |= pending.insert(id, true) == Some(true);
@@ -1495,62 +1504,128 @@ fn entry_results_are_ssa_safe(entry: FunctionValue<'_>) -> Result<bool, String> 
     Ok(!overwritten && !pending.values().any(|pending| *pending))
 }
 
+pub struct LocalResultSlots<'ctx> {
+    table: PointerValue<'ctx>,
+    ty: inkwell::types::ArrayType<'ctx>,
+    ids: Vec<u64>,
+}
+
+impl<'ctx> LocalResultSlots<'ctx> {
+    pub fn slot(
+        &self,
+        ctx: &'ctx Context,
+        builder: &Builder<'ctx>,
+        result: PointerValue<'ctx>,
+    ) -> Result<PointerValue<'ctx>, String> {
+        let id = crate::convert::get_result_index(result)?;
+        let index = self
+            .ids
+            .binary_search(&id)
+            .map_err(|_insertion_index| "Missing local result slot")?;
+        let index = u64::try_from(index).map_err(|e| e.to_string())?;
+        let i64_type = ctx.i64_type();
+        // SAFETY: the index is within the allocated table.
+        unsafe {
+            builder.build_gep(
+                self.ty,
+                self.table,
+                &[i64_type.const_zero(), i64_type.const_int(index, false)],
+                "result_slot",
+            )
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
 pub fn initialize_static_results<'ctx>(
     ctx: &'ctx Context,
     module: &Module<'ctx>,
     entry: FunctionValue<'ctx>,
-    dynamic: bool,
-) -> Result<(), String> {
-    if dynamic {
-        return Ok(());
+    flags: crate::aux::CapabilityFlags,
+) -> Result<Option<LocalResultSlots<'ctx>>, String> {
+    if flags.dynamic_result_management {
+        return Ok(None);
     }
-    let count = u32::try_from(get_required_num_results(entry)?).map_err(|e| e.to_string())?;
-    if !allows_computed_static_result_ids(module, entry, false)
-        && entry_results_are_ssa_safe(entry)?
-    {
-        return Ok(());
+    let mut count = u32::try_from(get_required_num_results(entry)?).map_err(|e| e.to_string())?;
+    let blocks = entry.get_basic_blocks();
+    let mut local_ids = None;
+    if !allows_computed_static_result_ids(module, entry, false) {
+        let calls = entry_scalar_result_calls(&blocks)?;
+        if entry_results_are_ssa_safe(&blocks, &calls)? {
+            return Ok(None);
+        }
+        if flags.dynamic_qubit_management {
+            // Dynamic qubit entries can overlap. Keep their scalar results
+            // invocation-local, with space only for the IDs they reference.
+            let mut ids: Vec<_> = calls.into_iter().map(|(_, id)| id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            count = u32::try_from(ids.len()).map_err(|e| e.to_string())?;
+            local_ids = Some(ids);
+        }
     }
     let ty = get_dynamic_result_slot_type(ctx).array_type(count);
-    let table = module.add_global(ty, None, STATIC_RESULTS);
-    table.set_linkage(Linkage::Private);
-    table.set_initializer(&ty.const_zero());
-    // Keep the empty table for static-ID bounds checks, but no lifecycle calls
-    // are needed. In particular, do not split a musttail call from its return.
-    if count == 0 {
-        return Ok(());
-    }
     let b = ctx.create_builder();
+    let ptr = ctx.ptr_type(AddressSpace::default());
     let first = entry
         .get_first_basic_block()
         .and_then(inkwell::basic_block::BasicBlock::get_first_instruction)
         .ok_or("Missing entry instructions")?;
-    let initialize = module.add_function(
-        "qir_qis.init_static_results",
-        ctx.void_type().fn_type(&[], false),
-        Some(Linkage::Private),
-    );
-    b.position_at_end(ctx.append_basic_block(initialize, "entry"));
+    let table = if local_ids.is_some() {
+        b.position_before(&first);
+        b.build_alloca(ty, "static_results")
+            .map_err(|e| e.to_string())?
+    } else {
+        let global = module.add_global(ty, None, STATIC_RESULTS);
+        global.set_linkage(Linkage::Private);
+        global.set_initializer(&ty.const_zero());
+        global.as_pointer_value()
+    };
+    // Keep the empty table for static-ID bounds checks, but no lifecycle calls
+    // are needed. In particular, do not split a musttail call from its return.
+    if count == 0 {
+        return Ok(None);
+    }
+    let initialize = local_ids.is_none().then(|| {
+        module.add_function(
+            "qir_qis.init_static_results",
+            ctx.void_type().fn_type(&[], false),
+            Some(Linkage::Private),
+        )
+    });
+    if let Some(initialize) = initialize {
+        b.position_at_end(ctx.append_basic_block(initialize, "entry"));
+    }
     // An aggregate zero store expands into hundreds of thousands of scalar
     // stores in downstream -O0 codegen at the static-result resource limit.
     b.build_memset(
-        table.as_pointer_value(),
+        table,
         1,
         ctx.i8_type().const_zero(),
         ty.size_of()
             .ok_or("Static result table must have a sized LLVM type")?,
     )
     .map_err(|e| e.to_string())?;
-    b.build_return(None).map_err(|e| e.to_string())?;
-    b.position_before(&first);
-    b.build_call(initialize, &[], "")
-        .map_err(|e| e.to_string())?;
-    // One shared table permits result operations in helpers without changing their ABI.
+    if let Some(initialize) = initialize {
+        b.build_return(None).map_err(|e| e.to_string())?;
+        b.position_before(&first);
+        b.build_call(initialize, &[], "")
+            .map_err(|e| e.to_string())?;
+    }
+    // Shared storage for result arrays and helper operations keeps their ABI.
     let cleanup = module.add_function(
         "qir_qis.clear_static_results",
-        ctx.void_type().fn_type(&[], false),
+        if local_ids.is_some() {
+            ctx.void_type().fn_type(&[ptr.into()], false)
+        } else {
+            ctx.void_type().fn_type(&[], false)
+        },
         Some(Linkage::Private),
     );
     b.position_at_end(ctx.append_basic_block(cleanup, "entry"));
+    let cleanup_table = cleanup
+        .get_first_param()
+        .map_or(table, |param| param.into_pointer_value());
     build_dynamic_array_loop(
         ctx,
         cleanup,
@@ -1558,12 +1633,7 @@ pub fn initialize_static_results<'ctx>(
         ctx.i64_type().const_int(u64::from(count), false),
         |b, i| {
             let slot = unsafe {
-                b.build_gep(
-                    ty,
-                    table.as_pointer_value(),
-                    &[ctx.i64_type().const_zero(), i],
-                    "slot",
-                )
+                b.build_gep(ty, cleanup_table, &[ctx.i64_type().const_zero(), i], "slot")
             }
             .map_err(|e| e.to_string())?;
             b.build_call(ensure_result_slot_clear(ctx, module), &[slot.into()], "")
@@ -1572,6 +1642,18 @@ pub fn initialize_static_results<'ctx>(
         },
     )?;
     b.build_return(None).map_err(|e| e.to_string())?;
+    let cleanup_arg = local_ids.as_ref().map(|_| table.into());
+    insert_static_result_cleanup(module, entry, &b, cleanup, cleanup_arg.as_slice())?;
+    Ok(local_ids.map(|ids| LocalResultSlots { table, ty, ids }))
+}
+
+fn insert_static_result_cleanup<'ctx>(
+    module: &Module<'ctx>,
+    entry: FunctionValue<'ctx>,
+    b: &Builder<'ctx>,
+    cleanup: FunctionValue<'ctx>,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<(), String> {
     // Scan helpers only if a musttail exit needs the answer.
     let mut helper_result_use = None;
     for bb in entry.get_basic_blocks() {
@@ -1601,7 +1683,7 @@ pub fn initialize_static_results<'ctx>(
                 );
             }
             b.position_before(&musttail.unwrap_or(ret));
-            b.build_call(cleanup, &[], "").map_err(|e| e.to_string())?;
+            b.build_call(cleanup, args, "").map_err(|e| e.to_string())?;
         }
     }
     Ok(())

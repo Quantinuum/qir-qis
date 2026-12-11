@@ -44,6 +44,8 @@ struct Runtime {
     next_qubit: u64,
     outputs: Vec<(String, Vec<bool>)>,
     errors: Vec<String>,
+    reenter_on_qubit_release: bool,
+    entry: Option<unsafe extern "C" fn() -> u64>,
 }
 thread_local! { static RUNTIME: RefCell<Runtime> = RefCell::default(); }
 
@@ -120,6 +122,19 @@ extern "C" fn runtime_panic(code: u32, message: *const u8) {
     std::process::exit(77);
 }
 extern "C" fn noop_qubit(_: u64) {}
+extern "C" fn release_qubit(_: u64) {
+    let entry = RUNTIME.with_borrow_mut(|rt| {
+        if std::mem::take(&mut rt.reenter_on_qubit_release) {
+            rt.entry
+        } else {
+            None
+        }
+    });
+    if let Some(entry) = entry {
+        // SAFETY: execute_inner keeps the JIT engine alive during this callback.
+        let _ = unsafe { entry() };
+    }
+}
 extern "C" fn setup(_: u64) {}
 extern "C" fn teardown() -> u64 {
     0
@@ -465,7 +480,7 @@ declare void @___dec_future_refcount(i64) memory(none) nofree nosync willreturn"
     // Direct translation accepts these existing runtime declarations; public QIR
     // validation intentionally keeps its narrower external-function policy.
     for level in 0..=3 {
-        let rt = execute_inner(&ll, level, None, 1, false);
+        let rt = execute_inner(&ll, level, None, 1, false, false);
         assert_eq!(
             (rt.reads, rt.decrements, rt.allocated, rt.freed),
             (1, 1, 1, 1)
@@ -502,7 +517,7 @@ fn fixture_lowering_has_expected_storage_without_snapshotting_entire_modules() {
 }
 
 fn execute(ll: &str, optimization: u32, fail_after: Option<usize>, expected_exit: u64) -> Runtime {
-    execute_inner(ll, optimization, fail_after, expected_exit, true)
+    execute_inner(ll, optimization, fail_after, expected_exit, true, false)
 }
 
 fn execute_inner(
@@ -511,6 +526,7 @@ fn execute_inner(
     fail_after: Option<usize>,
     expected_exit: u64,
     validate: bool,
+    reenter_on_release: bool,
 ) -> Runtime {
     let _guard = JIT_LOCK
         .lock()
@@ -546,7 +562,7 @@ fn execute_inner(
         ("___read_future_bool", read_future as *const () as usize),
         ("___dec_future_refcount", decrement as *const () as usize),
         ("___qalloc", qubit_allocate as *const () as usize),
-        ("___qfree", noop_qubit as *const () as usize),
+        ("___qfree", release_qubit as *const () as usize),
         ("___reset", noop_qubit as *const () as usize),
         ("print_bool", print_bool as *const () as usize),
         ("print_bool_arr", print_array as *const () as usize),
@@ -563,10 +579,17 @@ fn execute_inner(
     }
     // SAFETY: the fixture entry has exactly the declared C ABI and runtime stubs.
     let result = unsafe {
-        engine
+        let entry = engine
             .get_function::<unsafe extern "C" fn() -> u64>("___user_qir_entry")
-            .unwrap()
-            .call()
+            .unwrap();
+        if reenter_on_release {
+            RUNTIME.with_borrow_mut(|rt| {
+                rt.next_qubit = 1;
+                rt.reenter_on_qubit_release = true;
+                rt.entry = Some(entry.as_raw());
+            });
+        }
+        entry.call()
     };
     assert_eq!(result, expected_exit);
     let runtime = RUNTIME.with_borrow_mut(std::mem::take);
@@ -629,6 +652,41 @@ fn result_capabilities_follow_spec_matrix() {
 }
 
 #[test]
+fn entry_scalar_storage_is_isolated_across_overlapping_invocations() {
+    let ll = qir(
+        r"entry:
+  %q = call ptr @__quantum__rt__qubit_allocate(ptr null)
+  call void @__quantum__qis__mz__body(ptr %q, ptr null)
+  call void @__quantum__rt__qubit_release(ptr %q)
+  br i1 true, label %output, label %unread
+output:
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  ret i64 0
+unread:
+  ret i64 0",
+        r"declare ptr @__quantum__rt__qubit_allocate(ptr)
+declare void @__quantum__rt__qubit_release(ptr)",
+        false,
+        false,
+    )
+    .replace(
+        "\"dynamic_qubit_management\", i1 false",
+        "\"dynamic_qubit_management\", i1 true",
+    );
+    for level in [0, 2] {
+        let rt = execute_inner(&ll, level, None, 0, true, true);
+        assert_eq!(
+            rt.outputs,
+            vec![
+                ("USER:RESULT:out".into(), vec![false]),
+                ("USER:RESULT:out".into(), vec![true]),
+            ]
+        );
+        assert_eq!((rt.reads, rt.decrements), (2, 2));
+    }
+}
+
+#[test]
 fn straight_line_static_results_keep_the_ssa_fast_path() {
     let ll = qir(
         r"entry:
@@ -687,7 +745,7 @@ entry:
         for level in [0, 2] {
             // Direct translation accepts zero-qubit entries; validate_qir
             // requires dynamic qubit management for them.
-            let rt = execute_inner(&ll, level, None, 0, dynamic_qubits);
+            let rt = execute_inner(&ll, level, None, 0, dynamic_qubits, false);
             assert_eq!((rt.reads, rt.decrements, rt.allocated), (0, 0, 0));
         }
     }
