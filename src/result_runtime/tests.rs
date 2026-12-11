@@ -787,12 +787,24 @@ output:
         assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
         assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 1, 0));
     }
-    let bc = qir_ll_to_bc(&ll).unwrap();
-    let output = qir_to_qis(&bc, 0, "native", None).unwrap();
-    let ctx = Context::create();
-    let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "straight_line");
-    let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
-    assert!(module.get_global(super::STATIC_RESULTS).is_none());
+    for (ll, uses_slots) in [(ll, false), (unread_static_measurements(1, false), true)] {
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        let output = qir_to_qis(&bc, 0, "native", None).unwrap();
+        let ctx = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "straight_line");
+        let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+        assert!(module.get_global(super::STATIC_RESULTS).is_none());
+        let sets_pending = module
+            .get_function("___user_qir_entry")
+            .unwrap()
+            .get_basic_blocks()
+            .into_iter()
+            .flat_map(inkwell::basic_block::BasicBlock::get_instructions)
+            .filter_map(|i| inkwell::values::CallSiteValue::try_from(i).ok())
+            .filter_map(inkwell::values::CallSiteValue::get_called_fn_value)
+            .any(|callee| callee.get_name().to_bytes() == b"qir_qis.result_set_pending");
+        assert_eq!(sets_pending, uses_slots, "unexpected slot use at -O0");
+    }
 }
 
 #[test]
@@ -974,6 +986,7 @@ fn unmeasured_entry_results_keep_the_translation_error() {
         for exit in [
             "ret i64 0",
             "br i1 true, label %yes, label %no\nyes:\n ret i64 0\nno:\n ret i64 0",
+            "call void @__quantum__qis__mz__body(ptr null, ptr null)\n ret i64 0",
             "call void @__quantum__qis__mz__body(ptr null, ptr null)\n unreachable",
         ] {
             let ll = qir(&format!("entry:\n {operation}\n {exit}"), "", false, false);
