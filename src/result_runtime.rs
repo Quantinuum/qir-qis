@@ -1572,6 +1572,8 @@ pub fn initialize_static_results<'ctx>(
         },
     )?;
     b.build_return(None).map_err(|e| e.to_string())?;
+    // Scan helpers only if a musttail exit needs the answer.
+    let mut helper_result_use = None;
     for bb in entry.get_basic_blocks() {
         if let Some(ret) = bb
             .get_terminator()
@@ -1590,7 +1592,9 @@ pub fn initialize_static_results<'ctx>(
                 (call.get_tail_call_kind() == LLVMTailCallKind::LLVMTailCallKindMustTail)
                     .then_some(instruction)
             });
-            if musttail.is_some() && helpers_use_results(module, entry) {
+            if musttail.is_some()
+                && *helper_result_use.get_or_insert_with(|| helpers_use_results(module, entry))
+            {
                 return Err(
                     "Entry-point musttail calls are unsupported when helpers use static results"
                         .into(),
