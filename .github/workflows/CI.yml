@@ -11,15 +11,9 @@ on:
     types:
       - opened
       - synchronize
-    paths-ignore:
-      - "AGENTS.md"
-      - "README.md"
-      - "CONTRIBUTING.md"
-      - "DEVELOPMENT.md"
-      - "CHANGELOG.md"
-      - "LICENSE"
-      - "qtm-qir-reference.md"
-      - ".github/*.md"
+      - reopened
+  merge_group:
+    types: [checks_requested]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -140,7 +134,7 @@ jobs:
           RUSTC_WRAPPER: ""
         run: |
           cargo binstall --no-confirm --force sccache
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ "${{ github.event_name }}" != "merge_group" ]; then
             cargo binstall --no-confirm --force cargo-msrv
           fi
       - name: Restore sccache
@@ -162,12 +156,12 @@ jobs:
           SKIP: no-commit-to-branch
         run: uvx prek run --all-files
       - name: Verify Python stubs are up to date
-        if: github.event_name == 'pull_request' && steps.stub_changes.outputs.lib_rs == 'true'
+        if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && steps.stub_changes.outputs.lib_rs == 'true')
         run: |
           make stubs
           git diff --exit-code -- qir_qis.pyi
       - name: Verify the MSRV
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         run: cargo msrv verify
 
   audit:

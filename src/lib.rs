@@ -1129,7 +1129,7 @@ mod aux {
                         "Input QIR must not define internal helper function: {fn_name}"
                     ));
                 } else if fn_name.starts_with("__quantum__qis__") {
-                    let is_barrier = parse_barrier_arity(fn_name).is_ok_and(|arity| {
+                    let is_barrier = parse_barrier_arity(fn_name).is_some_and(|arity| {
                         if let Some(max_qubits) = required_num_qubits_for_barrier
                             && let Ok(arity_u32) = u32::try_from(arity)
                             && arity_u32 > max_qubits
@@ -1195,6 +1195,15 @@ mod aux {
                         continue;
                     };
 
+                    let arg_count = call.count_arguments() as usize;
+                    if let Some(arity) = parse_barrier_arity(&callee_name)
+                        && arg_count != arity
+                    {
+                        functions_errors.push(format!(
+                            "Barrier function {callee_name} expects {arity} arguments, got {arg_count}"
+                        ));
+                    }
+
                     // --- validate_capability_usage ---
                     match callee_name.as_str() {
                         "__quantum__rt__qubit_array_allocate"
@@ -1216,12 +1225,9 @@ mod aux {
 
                     // Determine, without extracting operands, whether any check
                     // below needs this call site's arguments.
-                    let direct_qubit_positions = static_qubit_ctx.as_ref().map(|_| {
-                        direct_qubit_operand_positions(
-                            &callee_name,
-                            call.count_arguments() as usize,
-                        )
-                    });
+                    let direct_qubit_positions = static_qubit_ctx
+                        .as_ref()
+                        .map(|_| direct_qubit_operand_positions(&callee_name, arg_count));
                     let helper_qubit_positions = static_qubit_ctx
                         .as_ref()
                         .and_then(|(_, helper_qubit_params)| helper_qubit_params.get(&callee_name));
@@ -1236,7 +1242,7 @@ mod aux {
                             continue;
                         }
                     };
-                    call_args.truncate(call.count_arguments() as usize);
+                    call_args.truncate(arg_count);
 
                     // --- validate_static_qubit_helper_usage (per-call-site pass) ---
                     if let Some((required_num_qubits, _)) = static_qubit_ctx.as_ref() {
@@ -2811,13 +2817,12 @@ mod aux {
         Ok(())
     }
 
-    fn parse_barrier_arity(fn_name: &str) -> Result<usize, String> {
+    fn parse_barrier_arity(fn_name: &str) -> Option<usize> {
         fn_name
             .strip_prefix("__quantum__qis__barrier")
             .and_then(|s| s.strip_suffix("__body"))
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .ok_or_else(|| format!("Invalid barrier function name: {fn_name}"))
     }
 
     #[allow(
@@ -2835,7 +2840,8 @@ mod aux {
         let builder = ctx.create_builder();
         builder.position_before(instr);
 
-        let num_qubits = parse_barrier_arity(fn_name)?;
+        let num_qubits = parse_barrier_arity(fn_name)
+            .ok_or_else(|| format!("Invalid barrier function name: {fn_name}"))?;
 
         // Extract qubit arguments (excluding the last operand which is the function pointer)
         let all_operands: Vec<BasicValueEnum> = extract_operands(instr)?;
@@ -5646,6 +5652,37 @@ attributes #0 = { "entry_point" "qir_profiles"="base_profile" "output_labeling_s
         assert!(err.contains("Unsupported QIR QIS function: __quantum__qis__barrier2__adj"));
     }
 
+    #[rstest]
+    #[case::too_many("1", "ptr, ptr", "ptr null, ptr inttoptr (i64 1 to ptr)", 2)]
+    #[case::too_few("2", "ptr", "ptr null", 1)]
+    fn test_validate_qir_rejects_barrier_argument_count_mismatch(
+        #[case] arity: &str,
+        #[case] params: &str,
+        #[case] args: &str,
+        #[case] arg_count: usize,
+    ) {
+        let name = format!("__quantum__qis__barrier{arity}__body");
+        let ll_text = minimal_qir_with_body(
+            "2",
+            "1",
+            "1",
+            &format!("declare void @{name}({params})"),
+            &format!("  call void @{name}({args})"),
+        );
+        let bc = qir_ll_to_bc(&ll_text).expect("barrier IR should parse");
+        let err = validate_qir(&bc, None).expect_err("barrier argument count should be checked");
+        assert!(err.contains(&format!(
+            "Barrier function {name} expects {arity} arguments, got {arg_count}"
+        )));
+    }
+
+    #[test]
+    fn test_validate_qir_accepts_multi_digit_barrier_arity() {
+        let bc = qir_ll_to_bc(include_str!("../tests/data/barrier_multi.ll"))
+            .expect("multi-digit barrier IR should parse");
+        validate_qir(&bc, None).expect("multi-digit barrier arity should validate");
+    }
+
     #[test]
     fn test_validate_qir_accepts_barrier_matching_required_qubits() {
         let ll_text = r#"
@@ -7298,6 +7335,11 @@ attributes #0 = { "entry_point" "qir_profiles"="adaptive_profile" "output_labeli
             ),
             (
                 "wrong length type",
+                "declare void @__quantum__rt__qubit_array_allocate(i32, ptr, ptr)",
+                "__quantum__rt__qubit_array_allocate",
+            ),
+            (
+                "wrong result length type",
                 "declare void @__quantum__rt__result_array_allocate(i32, ptr, ptr)",
                 "__quantum__rt__result_array_allocate",
             ),
