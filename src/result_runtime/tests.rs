@@ -525,6 +525,14 @@ fn execute(ll: &str, optimization: u32, fail_after: Option<usize>, expected_exit
     execute_inner(ll, optimization, fail_after, expected_exit, true, false)
 }
 
+fn test_target(optimization: u32) -> &'static str {
+    if cfg!(windows) && optimization > 0 {
+        "x86-64"
+    } else {
+        "native"
+    }
+}
+
 fn execute_inner(
     ll: &str,
     optimization: u32,
@@ -549,12 +557,8 @@ fn execute_inner(
     if validate {
         validate_qir(&bc, None).expect("spec-valid QIR");
     }
-    let target = if cfg!(windows) && optimization > 0 {
-        "x86-64"
-    } else {
-        "native"
-    };
-    let compiled = qir_to_qis(&bc, optimization, target, None).expect("translate QIR");
+    let compiled =
+        qir_to_qis(&bc, optimization, test_target(optimization), None).expect("translate QIR");
     let ctx = Context::create();
     let buffer = MemoryBuffer::create_from_memory_range_copy(&compiled, "qis");
     let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
@@ -853,17 +857,102 @@ fn unreachable_static_measurements_do_not_allocate_result_slots() {
         let bc = qir_ll_to_bc(&ll).unwrap();
         validate_qir(&bc, None).unwrap();
         for level in [0, 2] {
-            let output = qir_to_qis(&bc, level, "native", None).unwrap();
+            let output = qir_to_qis(&bc, level, test_target(level), None).unwrap();
             let ctx = Context::create();
             let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "dead_measurements");
             let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
             module.verify().unwrap();
+            if level == 0 && !attrs.is_empty() {
+                let entry = module.get_function("___user_qir_entry").unwrap();
+                let kind = inkwell::attributes::Attribute::get_named_enum_kind_id("optnone");
+                assert!(
+                    entry
+                        .get_enum_attribute(inkwell::attributes::AttributeLoc::Function, kind)
+                        .is_some()
+                );
+            }
             assert!(module.get_function("heap_alloc").is_none());
             assert!(module.get_function("heap_free").is_none());
             let rt = execute(&ll, level, Some(0), 0);
             assert_eq!((rt.reads, rt.decrements, rt.allocated), (0, 0, 0));
         }
     }
+}
+
+#[test]
+fn unreachable_measurements_do_not_hide_unsupported_calls() {
+    for measurement in [
+        "",
+        "measure:\n call void @__quantum__qis__mz__body(ptr null, ptr null)\n ret i64 0",
+    ] {
+        let ll = qir(
+            &format!(
+                "entry:\n ret i64 0\nexternal:\n call void @external_counter()\n ret i64 0\n{measurement}"
+            ),
+            "declare void @external_counter()",
+            false,
+            false,
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        let error = qir_to_qis(&bc, 0, "native", None)
+            .map(|_| ())
+            .expect_err("lowering must diagnose the unsupported external");
+        assert_eq!(error, "Unsupported function: external_counter");
+    }
+}
+
+#[test]
+fn heap_backed_result_entries_require_nounwind_for_forwarded_calls() {
+    let count = super::STACK_RESULT_SLOTS + 1;
+    let base = unread_static_measurements(count, false);
+    for (in_helper, call_attrs, declaration_attrs) in [
+        (false, "", ""),
+        (true, "", ""),
+        (false, " nounwind", ""),
+        (true, "", " nounwind"),
+    ] {
+        let foreign = format!("call void @foreign(){call_attrs}");
+        let entry_call = if in_helper {
+            "call void @forward()"
+        } else {
+            foreign.as_str()
+        };
+        let mut ll = base.replacen("entry:\n", &format!("entry:\n {entry_call}\n"), 1);
+        writeln!(ll, "declare void @foreign(){declaration_attrs}").unwrap();
+        if in_helper {
+            writeln!(ll, "define void @forward() {{ {foreign}\n ret void }}").unwrap();
+        }
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        let output = crate::qir_to_qis_with_passthrough_calls(&bc, 0, "native", None, &["foreign"]);
+        if call_attrs.is_empty() && declaration_attrs.is_empty() {
+            let error = output.map(|_| ()).expect_err("forwarded call may unwind");
+            assert_eq!(
+                error,
+                "Pass-through function `foreign` must be nounwind with local static results"
+            );
+        } else {
+            assert!(output.is_ok(), "{:?}", output.err());
+        }
+    }
+    let invoking = base
+        .replace(
+            "define i64 @entry() #0",
+            "define i64 @entry() #0 personality ptr @personality",
+        )
+        .replacen(
+            "entry:\n",
+            "entry:\n invoke void @foreign() to label %body unwind label %exception\nexception:\n %error = landingpad { ptr, i32 } cleanup\n resume { ptr, i32 } %error\nbody:\n",
+            1,
+        )
+        + "\ndeclare void @foreign()\ndeclare i32 @personality(...)\n";
+    let bc = qir_ll_to_bc(&invoking).unwrap();
+    let error = crate::qir_to_qis_with_passthrough_calls(&bc, 0, "native", None, &["foreign"])
+        .map(|_| ())
+        .expect_err("an invoke can propagate an exception");
+    assert_eq!(
+        error,
+        "Pass-through function `foreign` must be nounwind with local static results"
+    );
 }
 
 #[test]
@@ -1400,6 +1489,40 @@ fn straight_line_pending_overwrites_and_unread_exits_use_storage() {
             assert_eq!(rt.outputs, outputs);
             assert_eq!((rt.reads, rt.decrements), (reads, decrements));
         }
+    }
+}
+
+#[test]
+fn straight_line_overwrites_before_cross_block_reads_use_storage() {
+    let count = 128;
+    let mut body = String::from("entry:\n br label %measure0\n");
+    for id in 0..count {
+        writeln!(
+            body,
+            "measure{id}:\n call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 {id} to ptr))\n br label %overwrite{id}\noverwrite{id}:\n call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 {id} to ptr))\n br label %measure{}",
+            id + 1
+        )
+        .unwrap();
+    }
+    writeln!(body, "measure{count}:").unwrap();
+    for id in 0..count {
+        writeln!(
+            body,
+            " %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))"
+        )
+        .unwrap();
+    }
+    body.push_str(
+        " call void @__quantum__rt__result_record_output(ptr null, ptr @tag)\n ret i64 0",
+    );
+    let ll = qir(&body, "", false, false).replace(
+        "\"required_num_results\"=\"2\"",
+        &format!("\"required_num_results\"=\"{count}\""),
+    );
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (count, 2 * count));
+        assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
     }
 }
 

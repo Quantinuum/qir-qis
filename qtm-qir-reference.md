@@ -219,6 +219,7 @@ Support boundary:
 - Loaded or selected static result IDs are supported with result arrays or result operations in helpers; entry-only scalar programs require constant IDs. Null-tag scalar output uses `result_<ID>` for constant static IDs, `result_static` for computed static IDs, or `result_dynamic` for dynamic results.
 - Entry-only scalar static results must be measured on every control-flow path to a read or scalar output. Translation returns `Expected measurement handle` if a path reaches that operation before the measurement.
 - Entry-point `musttail` calls that require static-result cleanup are supported only when helpers perform no result operations.
+- Forwarded external calls reachable from an entry with invocation-local static results must declare `nounwind` on each call or on the callee.
 - Result tags must resolve to private/internal constant `[N x i8]` global strings through zero-offset views. Label limits are 243 UTF-8 bytes for scalar results and 237 for result arrays.
 - `__quantum__rt__result_array_record_output` currently requires an array length that fits in `i32` for the downstream `print_bool_arr(...)` ABI.
 

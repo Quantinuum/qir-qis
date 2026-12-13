@@ -7,7 +7,7 @@
     reason = "builder operations construct fixed, internally checked LLVM helper layouts"
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use inkwell::{
@@ -1474,7 +1474,7 @@ fn reachable_result_predecessors(
     predecessors
 }
 
-pub fn prune_unreachable_scalar_result_blocks(
+pub fn remove_unreachable_scalar_result_calls(
     module: &Module<'_>,
     entry: FunctionValue<'_>,
     flags: crate::aux::CapabilityFlags,
@@ -1486,8 +1486,96 @@ pub fn prune_unreachable_scalar_result_blocks(
     {
         let reachable = reachable_result_predecessors(first);
         for block in entry.get_basic_blocks() {
-            if !reachable.contains_key(&block) && !entry_scalar_result_calls(block)?.is_empty() {
-                return crate::opt::remove_unreachable_blocks(entry);
+            if reachable.contains_key(&block) {
+                continue;
+            }
+            let calls: Vec<_> = block
+                .get_instructions()
+                .filter_map(|instruction| {
+                    let callee = CallSiteValue::try_from(instruction)
+                        .ok()?
+                        .get_called_fn_value()?;
+                    let op = ResultOp::from_name(callee.get_name().to_str().ok()?)?;
+                    op.result_operand()?;
+                    Some((instruction, op))
+                })
+                .collect();
+            for (instruction, op) in calls {
+                if op == ResultOp::Read {
+                    let value = inkwell::values::IntValue::try_from(instruction)
+                        .map_err(|()| "Expected integer result read")?;
+                    value.replace_all_uses_with(value.get_type().get_undef());
+                }
+                // Keep other calls available to normal lowering and its diagnostics.
+                instruction.erase_from_basic_block();
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_local_result_passthrough_calls(
+    module: &Module<'_>,
+    entry: FunctionValue<'_>,
+    passthrough_calls: &BTreeSet<String>,
+) -> Result<(), String> {
+    let loc = AttributeLoc::Function;
+    let kind = Attribute::get_named_enum_kind_id("nounwind");
+    let may_unwind: HashSet<_> = module
+        .get_functions()
+        .filter(|function| {
+            function.count_basic_blocks() == 0
+                && function.get_enum_attribute(loc, kind).is_none()
+                && (function
+                    .get_name()
+                    .to_str()
+                    .is_ok_and(|name| passthrough_calls.contains(name))
+                    || function.get_string_attribute(loc, "cudaq-fnid").is_some()
+                    || function.get_string_attribute(loc, "wasm").is_some())
+        })
+        .collect();
+    if may_unwind.is_empty() {
+        return Ok(());
+    }
+    let mut work = vec![entry];
+    let mut visited = HashSet::new();
+    while let Some(function) = work.pop() {
+        if !visited.insert(function) {
+            continue;
+        }
+        let Some(first) = function.get_first_basic_block() else {
+            continue;
+        };
+        let reachable = reachable_result_predecessors(first);
+        for block in function
+            .get_basic_blocks()
+            .into_iter()
+            .filter(|block| reachable.contains_key(block))
+        {
+            for instruction in block.get_instructions() {
+                let call = if let Ok(call) = CallSiteValue::try_from(instruction) {
+                    call
+                } else if matches!(
+                    instruction.get_opcode(),
+                    InstructionOpcode::Invoke | InstructionOpcode::CallBr
+                ) {
+                    // SAFETY: these opcodes are LLVM CallBase instructions.
+                    unsafe { CallSiteValue::new(instruction.as_value_ref()) }
+                } else {
+                    continue;
+                };
+                if let Some(callee) = call.get_called_fn_value() {
+                    if may_unwind.contains(&callee) && call.get_enum_attribute(loc, kind).is_none()
+                    {
+                        return Err(format!(
+                            "Pass-through function `{}` must be nounwind with local static results",
+                            callee.get_name().to_string_lossy()
+                        ));
+                    }
+                    if callee.count_basic_blocks() > 0 {
+                        work.push(callee);
+                    }
+                }
             }
         }
     }
@@ -1660,16 +1748,23 @@ fn validate_entry_result_measurements<'ctx>(
     Ok(())
 }
 
-/// Lexical SSA requires a straight-line return, lexical order of result calls,
-/// and no pending futures at overwrite or return.
-fn entry_results_are_ssa_safe<'ctx>(
+#[derive(PartialEq, Eq)]
+enum EntryResultLowering {
+    Ssa,
+    Slots,
+    ValidateSlots,
+}
+
+/// A complete straight-line scan proves measurement availability even when
+/// pending futures or reordered result blocks require slots.
+fn entry_result_lowering<'ctx>(
     entry: FunctionValue<'ctx>,
     blocks: &ScalarCallsByBlock<'ctx>,
-) -> bool {
+) -> EntryResultLowering {
     use inkwell::values::Operand;
 
     if blocks.is_empty() {
-        return true;
+        return EntryResultLowering::Ssa;
     }
     let mut pending = HashMap::new();
     let mut overwritten = false;
@@ -1690,7 +1785,7 @@ fn entry_results_are_ssa_safe<'ctx>(
                     }
                     ResultOp::Read | ResultOp::Output => {
                         let Some(future) = pending.get_mut(&id) else {
-                            return false;
+                            return EntryResultLowering::ValidateSlots;
                         };
                         *future = false;
                     }
@@ -1703,22 +1798,26 @@ fn entry_results_are_ssa_safe<'ctx>(
             }
         }
         let Some(terminator) = block.get_terminator() else {
-            return false;
+            return EntryResultLowering::ValidateSlots;
         };
         let opcode = terminator.get_opcode();
         if opcode == InstructionOpcode::Return {
-            return lexical_order
-                && seen_result_blocks == blocks.len()
-                && !overwritten
-                && !pending.values().any(|pending| *pending);
+            if seen_result_blocks != blocks.len() {
+                return EntryResultLowering::ValidateSlots;
+            }
+            return if lexical_order && !overwritten && !pending.values().any(|pending| *pending) {
+                EntryResultLowering::Ssa
+            } else {
+                EntryResultLowering::Slots
+            };
         }
         if opcode != InstructionOpcode::Br {
-            return false;
+            return EntryResultLowering::ValidateSlots;
         }
         // A br's first operand is a block only for an unconditional branch.
         next = terminator.get_operand(0).and_then(Operand::block);
     }
-    false
+    EntryResultLowering::ValidateSlots
 }
 
 pub struct LocalResultSlots<'ctx> {
@@ -1832,10 +1931,13 @@ pub fn initialize_static_results<'ctx>(
                 blocks.insert(block, (blocks.len(), calls));
             }
         }
-        if entry_results_are_ssa_safe(entry, &blocks) {
-            return Ok(None);
+        match entry_result_lowering(entry, &blocks) {
+            EntryResultLowering::Ssa => return Ok(None),
+            EntryResultLowering::Slots => {}
+            EntryResultLowering::ValidateSlots => {
+                validate_entry_result_measurements(entry, &blocks)?;
+            }
         }
-        validate_entry_result_measurements(entry, &blocks)?;
         // Entry-only scalar results belong to the invocation, even when
         // other resources (such as static qubits) use shared storage.
         let mut ids: Vec<_> = blocks

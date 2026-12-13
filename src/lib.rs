@@ -3460,7 +3460,7 @@ pub fn qir_to_qis_with_passthrough_calls(
         return Err(validation_errors.join("; "));
     }
 
-    crate::result_runtime::prune_unreachable_scalar_result_blocks(
+    crate::result_runtime::remove_unreachable_scalar_result_calls(
         &module,
         entry_fn,
         capability_flags,
@@ -3495,6 +3495,13 @@ pub fn qir_to_qis_with_passthrough_calls(
         local_results.as_ref(),
         &original_calls,
     )?;
+    if local_results.is_some() {
+        crate::result_runtime::validate_local_result_passthrough_calls(
+            &module,
+            entry_fn,
+            &passthrough_calls,
+        )?;
+    }
 
     if let Some(qubit_array) = qubit_array {
         free_all_qubits(&ctx, &module, entry_fn, qubit_array)?;
