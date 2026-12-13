@@ -1083,6 +1083,92 @@ fn unmeasured_entry_results_keep_the_translation_error() {
 }
 
 #[test]
+fn unmeasured_result_is_rejected_only_if_the_use_is_reachable() {
+    for operation in [
+        "%value = call i1 @__quantum__rt__read_result(ptr null)",
+        "call void @__quantum__rt__result_record_output(ptr null, ptr @tag)",
+    ] {
+        for (terminator, reachable) in [("ret i64 0", false), ("br label %use", true)] {
+            let ll = qir(
+                &format!("entry:\n {terminator}\nuse:\n {operation}\n ret i64 0"),
+                "",
+                false,
+                false,
+            );
+            let bc = qir_ll_to_bc(&ll).unwrap();
+            validate_qir(&bc, None).unwrap();
+            for level in [0, 2] {
+                if reachable {
+                    let error = qir_to_qis(&bc, level, "native", None)
+                        .map(|_| ())
+                        .expect_err("the reachable use has no measurement");
+                    assert_eq!(error, "Expected measurement handle");
+                } else {
+                    let rt = execute(&ll, level, None, 0);
+                    assert_eq!((rt.reads, rt.decrements), (0, 0));
+                    assert_eq!(rt.outputs.len(), 0, "{:?}", rt.outputs);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_measurement_results_share_a_long_control_flow_prefix() {
+    let count = 128;
+    let mut body = String::from("entry:\n br label %prefix0\n");
+    for block in 0..count {
+        writeln!(body, "prefix{block}:").unwrap();
+        if block + 1 == count {
+            body.push_str(" br i1 true, label %left, label %right\n");
+        } else {
+            writeln!(body, " br label %prefix{}", block + 1).unwrap();
+        }
+    }
+    for (side, qubit) in [("left", "inttoptr (i64 1 to ptr)"), ("right", "null")] {
+        writeln!(body, "{side}:").unwrap();
+        for id in 0..count {
+            writeln!(
+                body,
+                " call void @__quantum__qis__mz__body(ptr {qubit}, ptr inttoptr (i64 {id} to ptr))"
+            )
+            .unwrap();
+        }
+        body.push_str(" br label %join\n");
+    }
+    body.push_str("join:\n");
+    for id in 0..count {
+        writeln!(
+            body,
+            " %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))"
+        )
+        .unwrap();
+    }
+    body.push_str(
+        " call void @__quantum__rt__result_record_output(ptr null, ptr @tag)\n ret i64 0",
+    );
+    let ll = qir(&body, "", false, false).replace(
+        "\"required_num_results\"=\"2\"",
+        &format!("\"required_num_results\"=\"{count}\""),
+    );
+    let early_read = ll.replacen(
+        " br label %prefix0",
+        " %early = call i1 @__quantum__rt__read_result(ptr null)\n br label %prefix0",
+        1,
+    );
+    let bc = qir_ll_to_bc(&early_read).unwrap();
+    for level in [0, 2] {
+        let error = qir_to_qis(&bc, level, "native", None)
+            .map(|_| ())
+            .expect_err("one result in the group is used before either measurement");
+        assert_eq!(error, "Expected measurement handle");
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (count, count));
+        assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
+    }
+}
+
+#[test]
 fn entry_results_require_a_measurement_on_every_path_to_a_join() {
     for operation in [
         "%value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))",

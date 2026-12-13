@@ -1550,8 +1550,9 @@ fn validate_entry_result_measurements<'ctx>(
     }
     let entry = entry.get_first_basic_block().ok_or("Missing entry block")?;
     let mut dominance = None;
+    let mut uses_by_sites = HashMap::<Vec<_>, HashSet<_>>::new();
     for (id, uses) in early_uses {
-        let sites = measurements.get(&id).ok_or("Expected measurement handle")?;
+        let sites = measurements.remove(&id).unwrap_or_default();
         if sites.len() == 1
             && let Some(site) = sites.iter().next()
         {
@@ -1576,6 +1577,14 @@ fn validate_entry_result_measurements<'ctx>(
             }
             continue;
         }
+        // Results with the same measurement blocks have the same unmeasured
+        // paths, including results with no measurement blocks at all.
+        let mut sites: Vec<_> = sites.into_iter().collect();
+        sites.sort_unstable_by_key(BasicBlock::as_mut_ptr);
+        uses_by_sites.entry(sites).or_default().extend(uses);
+    }
+    for (sites, uses) in uses_by_sites {
+        let sites: HashSet<_> = sites.into_iter().collect();
         let mut work = vec![entry];
         let mut visited = HashSet::new();
         while let Some(block) = work.pop() {
