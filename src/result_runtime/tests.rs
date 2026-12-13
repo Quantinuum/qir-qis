@@ -934,25 +934,91 @@ fn heap_backed_result_entries_require_nounwind_for_forwarded_calls() {
             assert!(output.is_ok(), "{:?}", output.err());
         }
     }
-    let invoking = base
-        .replace(
-            "define i64 @entry() #0",
-            "define i64 @entry() #0 personality ptr @personality",
-        )
-        .replacen(
-            "entry:\n",
-            "entry:\n invoke void @foreign() to label %body unwind label %exception\nexception:\n %error = landingpad { ptr, i32 } cleanup\n resume { ptr, i32 } %error\nbody:\n",
-            1,
-        )
-        + "\ndeclare void @foreign()\ndeclare i32 @personality(...)\n";
-    let bc = qir_ll_to_bc(&invoking).unwrap();
-    let error = crate::qir_to_qis_with_passthrough_calls(&bc, 0, "native", None, &["foreign"])
-        .map(|_| ())
-        .expect_err("an invoke can propagate an exception");
-    assert_eq!(
-        error,
-        "Pass-through function `foreign` must be nounwind with local static results"
+}
+
+#[test]
+fn invokes_are_rejected_before_lowering_pending_static_results() {
+    let count = super::STACK_RESULT_SLOTS + 1;
+    let base = unread_static_measurements(count, false).replace(
+        "define i64 @entry() #0",
+        "define i64 @entry() #0 personality ptr @personality",
     );
+    let error = "Unsupported LLVM instruction: invoke";
+    for invocation in [
+        "invoke void @foreign()",
+        "invoke void @foreign(i64 1)",
+        "%target = load ptr, ptr @foreign_ptr\n invoke void %target()",
+    ] {
+        let ll = base.replacen(
+            "ret i64 0",
+            &format!(
+                "{invocation} to label %done unwind label %exception
+done:
+  ret i64 0
+exception:
+  %error = landingpad {{ ptr, i32 }} cleanup
+  resume {{ ptr, i32 }} %error"
+            ),
+            1,
+        ) + "\n@foreign_ptr = internal global ptr @foreign\ndeclare void @foreign()\ndeclare i32 @personality(...)\n";
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        for level in [0, 2] {
+            let actual = qir_to_qis(&bc, level, test_target(level), None)
+                .map(|_| ())
+                .expect_err("invoke can bypass return cleanup");
+            assert_eq!(actual, error);
+        }
+        let actual = validate_qir(&bc, None).expect_err("invoke is outside supported QIR");
+        assert!(actual.contains(error), "{actual}");
+    }
+}
+
+#[test]
+fn branching_static_result_entries_preserve_wasm_and_cudaq_calls() {
+    for attrs in [r#""wasm""#, r#""cudaq-fnid"="1""#, r#"nounwind "wasm""#] {
+        let ll = qir(
+            r"entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  %cond = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %cond, label %then, label %done
+then:
+  %answer = call i64 @add(i64 2, i64 3)
+  ret i64 %answer
+done:
+  ret i64 0",
+            &format!("declare i64 @add(i64, i64) {attrs}"),
+            false,
+            false,
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        validate_qir(&bc, None).unwrap();
+        for level in [0, 2] {
+            for passthrough in [&[][..], &["add"][..]] {
+                let output = crate::qir_to_qis_with_passthrough_calls(
+                    &bc,
+                    level,
+                    test_target(level),
+                    None,
+                    passthrough,
+                )
+                .unwrap();
+                let ctx = Context::create();
+                let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "tagged_call");
+                let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+                module.verify().unwrap();
+                let add = module.get_function("add").unwrap();
+                assert!(
+                    super::snapshot_calls(&module)
+                        .into_iter()
+                        .filter_map(|(_, instruction)| inkwell::values::CallSiteValue::try_from(
+                            instruction
+                        )
+                        .ok())
+                        .any(|call| call.get_called_fn_value() == Some(add))
+                );
+            }
+        }
+    }
 }
 
 #[test]

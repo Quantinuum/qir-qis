@@ -3645,7 +3645,7 @@ pub fn validate_qir(bc_bytes: &[u8], wasm_bytes: Option<&[u8]>) -> Result<(), St
 
     let wasm_fns = get_wasm_functions(wasm_bytes)?;
 
-    if let Err(error) = crate::result_runtime::validate_acyclic_calls(&module) {
+    if let Err(error) = crate::result_runtime::validate_call_graph(&module) {
         errors.push(error);
     }
     if let Err(error) = crate::result_runtime::validate_input_symbols(&ctx, &module) {

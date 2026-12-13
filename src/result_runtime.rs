@@ -177,14 +177,25 @@ pub fn snapshot_calls<'ctx>(
     calls
 }
 
-pub fn validate_acyclic_calls(module: &Module<'_>) -> Result<(), String> {
+pub fn validate_call_graph(module: &Module<'_>) -> Result<(), String> {
     let mut callees = HashMap::<_, Vec<_>>::new();
-    for (caller, instruction) in snapshot_calls(module) {
-        if let Ok(call) = CallSiteValue::try_from(instruction) {
-            // Lowering requires direct calls; unresolved targets could hide cycles.
-            let callee =
-                direct_callee(call).ok_or("Function call target must be a direct function")?;
-            callees.entry(caller).or_default().push(callee);
+    for caller in module.get_functions() {
+        for block in caller.get_basic_blocks() {
+            // Invokes bypass ordinary call lowering and return-path cleanup.
+            if block
+                .get_terminator()
+                .is_some_and(|term| term.get_opcode() == InstructionOpcode::Invoke)
+            {
+                return Err("Unsupported LLVM instruction: invoke".into());
+            }
+            for instruction in block.get_instructions() {
+                if let Ok(call) = CallSiteValue::try_from(instruction) {
+                    // Lowering requires direct calls; unresolved targets could hide cycles.
+                    let callee = direct_callee(call)
+                        .ok_or("Function call target must be a direct function")?;
+                    callees.entry(caller).or_default().push(callee);
+                }
+            }
         }
     }
 
@@ -1347,7 +1358,7 @@ pub fn ensure_dynamic_result_array_allocate<'ctx>(
 }
 
 pub fn validate_translation_input(ctx: &Context, module: &Module<'_>) -> Result<(), String> {
-    validate_acyclic_calls(module)?;
+    validate_call_graph(module)?;
     validate_input_symbols(ctx, module)?;
     let checks = validate_result_calls(ctx, module);
     let mut errors = checks.errors;
@@ -1526,12 +1537,14 @@ pub fn validate_local_result_passthrough_calls(
         .filter(|function| {
             function.count_basic_blocks() == 0
                 && function.get_enum_attribute(loc, kind).is_none()
-                && (function
+                // These tags identify calls lowered by a downstream adapter.
+                // That adapter is responsible for returning through the QIR entry.
+                && function.get_string_attribute(loc, "cudaq-fnid").is_none()
+                && function.get_string_attribute(loc, "wasm").is_none()
+                && function
                     .get_name()
                     .to_str()
                     .is_ok_and(|name| passthrough_calls.contains(name))
-                    || function.get_string_attribute(loc, "cudaq-fnid").is_some()
-                    || function.get_string_attribute(loc, "wasm").is_some())
         })
         .collect();
     if may_unwind.is_empty() {
@@ -1555,11 +1568,8 @@ pub fn validate_local_result_passthrough_calls(
             for instruction in block.get_instructions() {
                 let call = if let Ok(call) = CallSiteValue::try_from(instruction) {
                     call
-                } else if matches!(
-                    instruction.get_opcode(),
-                    InstructionOpcode::Invoke | InstructionOpcode::CallBr
-                ) {
-                    // SAFETY: these opcodes are LLVM CallBase instructions.
+                } else if instruction.get_opcode() == InstructionOpcode::CallBr {
+                    // SAFETY: CallBr is an LLVM CallBase instruction.
                     unsafe { CallSiteValue::new(instruction.as_value_ref()) }
                 } else {
                     continue;
