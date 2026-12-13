@@ -1441,11 +1441,57 @@ type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<(ResultOp,
 
 fn result_cfg_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
     block.get_terminator().into_iter().flat_map(|terminator| {
-        terminator
-            .get_operands()
-            .flatten()
-            .filter_map(inkwell::values::Operand::block)
+        // SAFETY: LLVM only accepts terminators here. The successor API
+        // avoids interpreting operands such as exception-handling tokens.
+        let count = unsafe { llvm_sys::core::LLVMGetNumSuccessors(terminator.as_value_ref()) };
+        (0..count).filter_map(move |index| {
+            // SAFETY: index is in LLVM's reported range. The block belongs
+            // to the same function and has the same context lifetime.
+            unsafe {
+                BasicBlock::new(llvm_sys::core::LLVMGetSuccessor(
+                    terminator.as_value_ref(),
+                    index,
+                ))
+            }
+        })
     })
+}
+
+fn reachable_result_predecessors(
+    entry: BasicBlock<'_>,
+) -> HashMap<BasicBlock<'_>, Vec<BasicBlock<'_>>> {
+    let mut predecessors = HashMap::<_, Vec<_>>::from([(entry, Vec::new())]);
+    let mut work = vec![entry];
+    while let Some(block) = work.pop() {
+        for successor in result_cfg_successors(block) {
+            let incoming = predecessors.entry(successor).or_insert_with(|| {
+                work.push(successor);
+                Vec::new()
+            });
+            incoming.push(block);
+        }
+    }
+    predecessors
+}
+
+pub fn prune_unreachable_scalar_result_blocks(
+    module: &Module<'_>,
+    entry: FunctionValue<'_>,
+    flags: crate::aux::CapabilityFlags,
+) -> Result<(), String> {
+    if !flags.dynamic_result_management
+        && entry.count_basic_blocks() > 1
+        && !allows_computed_static_result_ids(module, entry, false)
+        && let Some(first) = entry.get_first_basic_block()
+    {
+        let reachable = reachable_result_predecessors(first);
+        for block in entry.get_basic_blocks() {
+            if !reachable.contains_key(&block) && !entry_scalar_result_calls(block)?.is_empty() {
+                return crate::opt::remove_unreachable_blocks(entry);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Cooper–Harvey–Kennedy immediate dominators, followed by a tree walk that
@@ -1583,17 +1629,31 @@ fn validate_entry_result_measurements<'ctx>(
         sites.sort_unstable_by_key(BasicBlock::as_mut_ptr);
         uses_by_sites.entry(sites).or_default().extend(uses);
     }
+    let mut predecessors = None;
     for (sites, uses) in uses_by_sites {
+        if uses.contains(&entry) {
+            return Err("Expected measurement handle".into());
+        }
+        let predecessors = predecessors.get_or_insert_with(|| reachable_result_predecessors(entry));
         let sites: HashSet<_> = sites.into_iter().collect();
-        let mut work = vec![entry];
+        // Start before the use block: a later measurement in the same block
+        // does not satisfy this use, but a measurement on a predecessor can.
+        let mut work: Vec<_> = uses
+            .iter()
+            .filter_map(|block| predecessors.get(block))
+            .flatten()
+            .copied()
+            .collect();
         let mut visited = HashSet::new();
         while let Some(block) = work.pop() {
-            if uses.contains(&block) {
+            if sites.contains(&block) || !visited.insert(block) {
+                continue;
+            }
+            if block == entry {
                 return Err("Expected measurement handle".into());
             }
-            // Explore only paths on which this result is still unmeasured.
-            if !sites.contains(&block) && visited.insert(block) {
-                work.extend(result_cfg_successors(block));
+            if let Some(incoming) = predecessors.get(&block) {
+                work.extend(incoming.iter().copied());
             }
         }
     }

@@ -844,6 +844,29 @@ fn result_free_block_reordering_keeps_the_ssa_fast_path_above_stack_budget() {
 }
 
 #[test]
+fn unreachable_static_measurements_do_not_allocate_result_slots() {
+    let count = super::STACK_RESULT_SLOTS + 1;
+    let reachable = unread_static_measurements(count, false);
+    let dead = reachable.replacen("entry:\n", "entry:\n ret i64 0\ndead:\n", 1);
+    for attrs in ["", "noinline optnone "] {
+        let ll = dead.replacen("\"entry_point\"", &format!("{attrs}\"entry_point\""), 1);
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        validate_qir(&bc, None).unwrap();
+        for level in [0, 2] {
+            let output = qir_to_qis(&bc, level, "native", None).unwrap();
+            let ctx = Context::create();
+            let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "dead_measurements");
+            let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+            module.verify().unwrap();
+            assert!(module.get_function("heap_alloc").is_none());
+            assert!(module.get_function("heap_free").is_none());
+            let rt = execute(&ll, level, Some(0), 0);
+            assert_eq!((rt.reads, rt.decrements, rt.allocated), (0, 0, 0));
+        }
+    }
+}
+
+#[test]
 fn straight_line_static_results_keep_the_ssa_fast_path() {
     let ll = qir(
         r"entry:
@@ -1165,6 +1188,77 @@ fn multi_measurement_results_share_a_long_control_flow_prefix() {
         let rt = execute(&ll, level, None, 0);
         assert_eq!((rt.reads, rt.decrements), (count, count));
         assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
+    }
+}
+
+#[test]
+fn result_cfg_successors_handle_exception_tokens() {
+    let ll = r"
+declare i32 @__CxxFrameHandler3(...)
+declare void @may_throw()
+define void @test() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw() to label %done unwind label %dispatch
+dispatch:
+  %switch = catchswitch within none [label %handler] unwind to caller
+handler:
+  %pad = catchpad within %switch []
+  catchret from %pad to label %done
+done:
+  ret void
+}";
+    let ctx = Context::create();
+    let bc = qir_ll_to_bc(ll).unwrap();
+    let buffer = MemoryBuffer::create_from_memory_range_copy(&bc, "exception_tokens");
+    let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+    module.verify().unwrap();
+    let blocks = module.get_function("test").unwrap().get_basic_blocks();
+    let handler = blocks
+        .iter()
+        .find(|block| block.get_name().to_bytes() == b"handler")
+        .unwrap();
+    let successors: Vec<_> = super::result_cfg_successors(*handler).collect();
+    assert_eq!(successors.len(), 1);
+    assert_eq!(successors.first().unwrap().get_name().to_bytes(), b"done");
+}
+
+#[test]
+fn consecutive_diamonds_validate_each_result_at_its_join() {
+    let count = 128;
+    let mut body = String::from("entry:\n br label %diamond0\n");
+    for id in 0..count {
+        let br = if id == 0 {
+            "true".into()
+        } else {
+            format!("%r{}", id - 1)
+        };
+        writeln!(
+            body,
+            "diamond{id}:\n br i1 {br}, label %left{id}, label %right{id}"
+        )
+        .unwrap();
+        for (side, qubit) in [("left", "inttoptr (i64 1 to ptr)"), ("right", "null")] {
+            writeln!(
+                body,
+                "{side}{id}:\n call void @__quantum__qis__mz__body(ptr {qubit}, ptr inttoptr (i64 {id} to ptr))\n br label %join{id}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            body,
+            "join{id}:\n %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))\n br label %diamond{}",
+            id + 1
+        )
+        .unwrap();
+    }
+    writeln!(body, "diamond{count}:\n ret i64 0").unwrap();
+    let ll = qir(&body, "", false, false).replace(
+        "\"required_num_results\"=\"2\"",
+        &format!("\"required_num_results\"=\"{count}\""),
+    );
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (count, count));
     }
 }
 
@@ -1861,6 +1955,37 @@ entry:
 
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+    #[test]
+    fn sparse_static_result_ids_use_compact_slot_offsets(
+        ids in proptest::collection::btree_set(5_u64..64, 2..8)
+    ) {
+        use inkwell::{AddressSpace, values::Operand};
+
+        let ctx = Context::create();
+        let module = ctx.create_module("sparse_result_slots");
+        let function = module.add_function("test", ctx.void_type().fn_type(&[], false), None);
+        let builder = ctx.create_builder();
+        builder.position_at_end(ctx.append_basic_block(function, "entry"));
+        let ty = super::get_dynamic_result_slot_type(&ctx)
+            .array_type(u32::try_from(ids.len()).unwrap());
+        let slots = super::LocalResultSlots {
+            table: builder.build_alloca(ty, "results").unwrap(),
+            ty,
+            ids: ids.into_iter().collect(),
+        };
+        for (index, &id) in slots.ids.iter().enumerate() {
+            let pointer = ctx.i64_type().const_int(id, false).const_to_pointer(
+                ctx.ptr_type(AddressSpace::default()),
+            );
+            let gep = slots.slot(&ctx, &builder, pointer).unwrap().as_instruction().unwrap();
+            let offset = gep.get_operand(2).and_then(Operand::value).unwrap()
+                .into_int_value().get_zero_extended_constant();
+            proptest::prop_assert_eq!(offset, Some(u64::try_from(index).unwrap()));
+        }
+        builder.build_return(None).unwrap();
+        module.verify().unwrap();
+    }
     #[test]
     fn static_array_ids_preserve_arbitrary_order_and_repetition(ids in proptest::collection::vec(0_u64..2, 0..12)) {
         let mut body = format!("entry:\n %a = alloca [{} x ptr]\n", ids.len());

@@ -1,10 +1,43 @@
 use inkwell::OptimizationLevel;
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::module::Module;
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
+use inkwell::values::{AsValueRef, FunctionValue};
 use std::sync::Mutex;
+
+pub(crate) fn remove_unreachable_blocks(function: FunctionValue<'_>) -> Result<(), String> {
+    let kind = Attribute::get_named_enum_kind_id("optnone");
+    let optnone = function.get_enum_attribute(AttributeLoc::Function, kind);
+    if optnone.is_some() {
+        function.remove_enum_attribute(AttributeLoc::Function, kind);
+    }
+    let options = PassBuilderOptions::create();
+    // SAFETY: the function and options are live. This target-independent pass
+    // accepts a null target machine, including when translating at -O0.
+    let error = unsafe {
+        llvm_sys::transforms::pass_builder::LLVMRunPassesOnFunction(
+            function.as_value_ref(),
+            c"unreachableblockelim".as_ptr(),
+            std::ptr::null_mut(),
+            options.as_mut_ptr(),
+        )
+    };
+    // LLVM normally skips this pass on optnone functions. Restore the
+    // attribute so the caller's optimization policy is preserved.
+    if let Some(attribute) = optnone {
+        function.add_attribute(AttributeLoc::Function, attribute);
+    }
+    if error.is_null() {
+        Ok(())
+    } else {
+        // SAFETY: the non-null error handle is owned by this caller.
+        unsafe { llvm_sys::error::LLVMConsumeError(error) };
+        Err("Failed to remove unreachable entry blocks".into())
+    }
+}
 
 // Ensure LLVM targets are initialized only once to prevent SIGBUS crashes
 static TARGET_INIT: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| {

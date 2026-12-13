@@ -3460,6 +3460,11 @@ pub fn qir_to_qis_with_passthrough_calls(
         return Err(validation_errors.join("; "));
     }
 
+    crate::result_runtime::prune_unreachable_scalar_result_blocks(
+        &module,
+        entry_fn,
+        capability_flags,
+    )?;
     let original_calls = crate::result_runtime::snapshot_calls(&module);
     crate::result_runtime::clear_result_effect_attributes(&ctx, &module, &original_calls);
 
