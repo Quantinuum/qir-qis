@@ -695,8 +695,18 @@ declare void @__quantum__rt__qubit_release(ptr)",
         "\"dynamic_qubit_management\", i1 false",
         "\"dynamic_qubit_management\", i1 true",
     );
-    for level in [0, 2] {
-        let rt = execute_inner(&ll, level, None, 0, true, true);
+    let loaded = ll
+        .replace("\"arrays\", i1 false", "\"arrays\", i1 true")
+        .replace("ptr %q, ptr null)", "ptr %q, ptr %id)")
+        .replace(
+            "%q = call",
+            "%a = alloca [1 x ptr]\n store ptr null, ptr %a\n %id = load ptr, ptr %a\n %q = call",
+        );
+    for (ll, level) in [&ll, &loaded]
+        .into_iter()
+        .flat_map(|ll| [0, 2].map(|level| (ll, level)))
+    {
+        let rt = execute_inner(ll, level, None, 0, true, true);
         assert_eq!(
             rt.outputs,
             vec![
@@ -780,6 +790,46 @@ fn unread_static_measurements(count: u32, musttail: bool) -> String {
         )
 }
 
+fn unread_computed_result(count: u32, musttail: bool) -> String {
+    unread_static_measurements(1, musttail)
+        .replace("\"arrays\", i1 false", "\"arrays\", i1 true")
+        .replace(
+            "\"required_num_results\"=\"1\"",
+            &format!("\"required_num_results\"=\"{count}\""),
+        )
+        .replace(
+            "entry:\n",
+            "entry:\n %a = alloca [1 x ptr]\n store ptr null, ptr %a\n %id = load ptr, ptr %a\n",
+        )
+        .replace("ptr inttoptr (i64 0 to ptr)", "ptr %id")
+}
+
+#[test]
+fn sparse_literal_with_arrays_uses_only_one_local_slot() {
+    let ll = unread_static_measurements(1, false)
+        .replace("\"arrays\", i1 false", "\"arrays\", i1 true")
+        .replace(
+            "\"required_num_results\"=\"1\"",
+            "\"required_num_results\"=\"257\"",
+        )
+        .replace("i64 0 to ptr", "i64 256 to ptr");
+    for level in [0, 2] {
+        let rt = execute(&ll, level, Some(0), 0);
+        assert_eq!((rt.allocated, rt.decrements), (0, 1));
+    }
+}
+
+#[test]
+fn computed_result_cleanup_precedes_musttail() {
+    for (count, allocations) in [(256, 0), (257, 1)] {
+        for level in [0, 2] {
+            let rt = execute(&unread_computed_result(count, true), level, None, 0);
+            assert_eq!((rt.allocated, rt.freed), (allocations, allocations));
+            assert_eq!((rt.reads, rt.decrements), (0, 1));
+        }
+    }
+}
+
 #[test]
 fn local_result_tables_use_heap_above_stack_budget() {
     for musttail in [false, true] {
@@ -817,8 +867,10 @@ fn static_result_storage_preserves_leading_entry_phi() {
     }
 }
 
-#[test]
-fn reordered_straight_line_blocks_keep_the_ssa_fast_path_above_stack_budget() {
+#[rstest::rstest]
+fn reordered_straight_line_blocks_keep_the_ssa_fast_path_above_stack_budget(
+    #[values(false, true)] arrays: bool,
+) {
     let count = super::STACK_RESULT_SLOTS + 1;
     for split_reads_into_exit in [false, true] {
         let mut measure = String::new();
@@ -844,10 +896,15 @@ fn reordered_straight_line_blocks_keep_the_ssa_fast_path_above_stack_budget() {
         let body = format!(
             "entry:\n  br label %measure\nexit:\n{exit}  %out = zext i1 %r0 to i64\n  ret i64 %out\nmeasure:\n{measure}  br label %exit"
         );
-        let ll = qir(&body, "", false, false).replace(
+        let ll = qir(&body, "", false, arrays).replace(
             "\"required_num_results\"=\"2\"",
             &format!("\"required_num_results\"=\"{count}\""),
         );
+        let ll = if arrays {
+            ll.replace("exit:\n", "dead:\n %id = select i1 true, ptr null, ptr null\n call void @__quantum__qis__mz__body(ptr null, ptr %id)\n unreachable\nexit:\n")
+        } else {
+            ll
+        };
         let bc = qir_ll_to_bc(&ll).unwrap();
         validate_qir(&bc, None).unwrap();
         let output = qir_to_qis(&bc, 0, "native", None).unwrap();
@@ -979,25 +1036,29 @@ fn unreachable_measurements_do_not_hide_unsupported_calls() {
 #[test]
 fn implicit_native_calls_require_nounwind_before_local_cleanup() {
     for count in [1, super::STACK_RESULT_SLOTS + 1] {
-        let base = unread_static_measurements(count, false);
-        for (call, declaration) in [("", ""), (" nounwind", ""), ("", " nounwind")] {
-            let mut ll = base.replace(
-                "ret i64 0",
-                &format!("call void @___foreign(){call}\n  ret i64 0"),
-            );
-            writeln!(ll, "declare void @___foreign(){declaration}").unwrap();
-            let bc = qir_ll_to_bc(&ll).unwrap();
-            for level in [0, 2] {
-                let result = qir_to_qis(&bc, level, test_target(level), None);
-                if call.is_empty() && declaration.is_empty() {
-                    assert_eq!(
-                        result.err().as_deref(),
-                        Some(
-                            "Pass-through function `___foreign` must be nounwind with local static results"
-                        )
-                    );
-                } else {
-                    result.unwrap();
+        for base in [
+            unread_static_measurements(count, false),
+            unread_computed_result(count, false),
+        ] {
+            for (call, declaration) in [("", ""), (" nounwind", ""), ("", " nounwind")] {
+                let mut ll = base.replace(
+                    "ret i64 0",
+                    &format!("call void @___foreign(){call}\n  ret i64 0"),
+                );
+                writeln!(ll, "declare void @___foreign(){declaration}").unwrap();
+                let bc = qir_ll_to_bc(&ll).unwrap();
+                for level in [0, 2] {
+                    let result = qir_to_qis(&bc, level, test_target(level), None);
+                    if call.is_empty() && declaration.is_empty() {
+                        assert_eq!(
+                            result.err().as_deref(),
+                            Some(
+                                "Pass-through function `___foreign` must be nounwind with local static results"
+                            )
+                        );
+                    } else {
+                        result.unwrap();
+                    }
                 }
             }
         }
@@ -2638,10 +2699,21 @@ measure:
         false,
         true,
     );
-    let rt = execute(&ll, level, None, 0);
-    assert_eq!(rt.int_outputs, vec![(aggregate_tag.into(), 1)]);
-    assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
-    assert_eq!((rt.reads, rt.decrements), (2, 2));
+    let computed = ll
+        .replace(
+            "scalar:\n",
+            "scalar:\n %id = select i1 %other, ptr inttoptr (i64 1 to ptr), ptr null\n",
+        )
+        .replace(
+            "result_record_output(ptr null,",
+            "result_record_output(ptr %id,",
+        );
+    for ll in [&ll, &computed] {
+        let rt = execute(ll, level, None, 0);
+        assert_eq!(rt.int_outputs, vec![(aggregate_tag.into(), 1)]);
+        assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
+        assert_eq!((rt.reads, rt.decrements), (2, 2));
+    }
 }
 
 #[test]
@@ -3071,78 +3143,127 @@ fn malformed_runtime_symbols_fail_validation_and_direct_translation() {
     }
 }
 
-#[test]
 #[allow(
     clippy::panic,
     clippy::unreachable,
     reason = "child process must fail if its runtime termination path returns"
 )]
+fn run_result_panic_case(case: &str, level: u32) -> ! {
+    if matches!(case, "computed_table" | "static_table") {
+        let fixture = if case == "computed_table" {
+            unread_computed_result
+        } else {
+            unread_static_measurements
+        };
+        execute(
+            &fixture(super::STACK_RESULT_SLOTS + 1, false),
+            level,
+            Some(0),
+            0,
+        );
+        panic!("failed static table allocation returned");
+    }
+    let (body, dynamic, fail_after) = match case {
+        "scalar" => (
+            "entry:\n %r = call ptr @__quantum__rt__result_allocate(ptr null)\n ret i64 0",
+            true,
+            Some(0),
+        ),
+        "bulk" => (
+            "entry:\n %a = alloca [2 x ptr]\n call void @__quantum__rt__result_array_allocate(i64 2, ptr %a, ptr null)\n ret i64 0",
+            true,
+            Some(1),
+        ),
+        "bounds" => (
+            "entry:\n %a = alloca [1 x ptr]\n store ptr inttoptr (i64 2 to ptr), ptr %a\n call void @__quantum__rt__result_array_record_output(i64 1, ptr %a, ptr @tag)\n ret i64 0",
+            false,
+            None,
+        ),
+        "loaded_unmeasured" => (
+            "entry:\n %a = alloca [1 x ptr]\n store ptr null, ptr %a\n %id = load ptr, ptr %a\n call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))\n call i1 @__quantum__rt__read_result(ptr %id)\n ret i64 0",
+            false,
+            None,
+        ),
+        "output_unmeasured" => (
+            "entry:\n %a = alloca [1 x ptr]\n store ptr null, ptr %a\n %id = load ptr, ptr %a\n call void @__quantum__rt__result_record_output(ptr %id, ptr null)\n ret i64 0",
+            false,
+            None,
+        ),
+        "loaded_bounds" => (
+            "entry:\n %a = alloca [1 x ptr]\n store ptr inttoptr (i64 2 to ptr), ptr %a\n %id = load ptr, ptr %a\n call void @__quantum__qis__mz__body(ptr null, ptr %id)\n ret i64 0",
+            false,
+            None,
+        ),
+        "empty_bounds" => (
+            "entry:\n %a = alloca [1 x ptr]\n store ptr null, ptr %a\n call void @__quantum__rt__result_array_record_output(i64 1, ptr %a, ptr @tag)\n ret i64 0",
+            false,
+            None,
+        ),
+        _ => unreachable!("known child case"),
+    };
+    let mut ll = qir(body, "", dynamic, true);
+    if case == "empty_bounds" {
+        ll = ll.replace(
+            "\"required_num_results\"=\"2\"",
+            "\"required_num_results\"=\"0\"",
+        );
+    }
+    execute(&ll, level, fail_after, 0);
+    panic!("runtime error path returned");
+}
+
+#[test]
 fn allocation_failure_without_error_pointer_terminates_after_rollback() {
     const ENV: &str = "QIR_QIS_RESULT_PANIC_CASE";
     if let Ok(case) = std::env::var(ENV) {
-        if case == "static_table" {
-            execute(
-                &unread_static_measurements(super::STACK_RESULT_SLOTS + 1, false),
-                0,
-                Some(0),
-                0,
-            );
-            panic!("failed static table allocation returned");
-        }
-        let (body, dynamic, fail_after) = match case.as_str() {
-            "scalar" => (
-                "entry:\n %r = call ptr @__quantum__rt__result_allocate(ptr null)\n ret i64 0",
-                true,
-                Some(0),
-            ),
-            "bulk" => (
-                "entry:\n %a = alloca [2 x ptr]\n call void @__quantum__rt__result_array_allocate(i64 2, ptr %a, ptr null)\n ret i64 0",
-                true,
-                Some(1),
-            ),
-            "bounds" => (
-                "entry:\n %a = alloca [1 x ptr]\n store ptr inttoptr (i64 2 to ptr), ptr %a\n call void @__quantum__rt__result_array_record_output(i64 1, ptr %a, ptr @tag)\n ret i64 0",
-                false,
-                None,
-            ),
-            "empty_bounds" => (
-                "entry:\n %a = alloca [1 x ptr]\n store ptr null, ptr %a\n call void @__quantum__rt__result_array_record_output(i64 1, ptr %a, ptr @tag)\n ret i64 0",
-                false,
-                None,
-            ),
-            _ => unreachable!("known child case"),
-        };
-        let mut ll = qir(body, "", dynamic, true);
-        if case == "empty_bounds" {
-            ll = ll.replace(
-                "\"required_num_results\"=\"2\"",
-                "\"required_num_results\"=\"0\"",
-            );
-        }
-        execute(&ll, 0, fail_after, 0);
-        panic!("runtime error path returned");
+        let level = std::env::var("QIR_QIS_PANIC_LEVEL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        run_result_panic_case(&case, level);
     }
-    for case in ["scalar", "bulk", "static_table", "bounds", "empty_bounds"] {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "result_runtime::tests::allocation_failure_without_error_pointer_terminates_after_rollback", "--nocapture"])
-            .env(ENV, case).output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(77),
-            "{case}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("qir-qis runtime panic: 1001, live slots: 0"));
-        let expected_diagnostic = if case.ends_with("bounds") {
-            "EXIT:INT:Static result index out of bounds."
-        } else {
-            "EXIT:INT:No memory available for result allocation."
-        };
-        assert!(
-            stderr.contains(&format!("diagnostic: {expected_diagnostic}\n")),
-            "{stderr}"
-        );
+    for case in [
+        "scalar",
+        "bulk",
+        "static_table",
+        "bounds",
+        "empty_bounds",
+        "loaded_bounds",
+        "loaded_unmeasured",
+        "output_unmeasured",
+        "computed_table",
+    ] {
+        for level in [0, 2] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "result_runtime::tests::allocation_failure_without_error_pointer_terminates_after_rollback",
+                    "--nocapture",
+                ])
+                .env(ENV, case)
+                .env("QIR_QIS_PANIC_LEVEL", level.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(77),
+                "{case}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("qir-qis runtime panic: 1001, live slots: 0"));
+            let expected_diagnostic = if case.ends_with("unmeasured") {
+                "EXIT:INT:Expected measurement handle"
+            } else if case.ends_with("bounds") {
+                "EXIT:INT:Static result index out of bounds."
+            } else {
+                "EXIT:INT:No memory available for result allocation."
+            };
+            assert!(
+                stderr.contains(&format!("diagnostic: {expected_diagnostic}\n")),
+                "{stderr}"
+            );
+        }
     }
 }
 
@@ -3260,13 +3381,13 @@ proptest::proptest! {
         let slots = super::LocalResultSlots {
             table: builder.build_alloca(ty, "results").unwrap(),
             ty,
-            ids: ids.into_iter().collect(),
+            index: super::LocalResultIndex::Compact(ids.iter().copied().collect()),
         };
-        for (index, &id) in slots.ids.iter().enumerate() {
+        for (index, &id) in ids.iter().enumerate() {
             let pointer = ctx.i64_type().const_int(id, false).const_to_pointer(
                 ctx.ptr_type(AddressSpace::default()),
             );
-            let gep = slots.slot(&ctx, &builder, pointer).unwrap().as_instruction().unwrap();
+            let gep = slots.slot(&ctx, &module, &builder, pointer, super::ScalarAccess::Read).unwrap().as_instruction().unwrap();
             let offset = gep.get_operand(2).and_then(Operand::value).unwrap()
                 .into_int_value().get_zero_extended_constant();
             proptest::prop_assert_eq!(offset, Some(u64::try_from(index).unwrap()));
@@ -3499,6 +3620,8 @@ fn reserved_aliases_cannot_hide_result_storage_or_runtime_symbols() {
     for symbol in [
         "qir_qis.static_results",
         "qir_qis.result_read",
+        "qir_qis.measured_static_result_slot",
+        "qir_qis.missing_measurement",
         "heap_alloc",
         "heap_free",
         "panic",
@@ -3708,6 +3831,123 @@ fn static_table_initialization_uses_memset_at_resource_limit() {
             calls.first().unwrap().get_name().to_str().unwrap(),
             "llvm.memset.p0.i64"
         );
+    }
+}
+
+#[test]
+fn computed_ids_follow_branch_and_loop_overwrites() {
+    for qubit in ["null", "inttoptr (i64 1 to ptr)"] {
+        let ll = qir(
+            &format!(
+                r"entry:
+  call void @__quantum__qis__mz__body(ptr {qubit}, ptr null)
+  %take = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %take, label %left, label %right
+left:
+  br label %loop
+right:
+  br label %loop
+loop:
+  %id = phi ptr [null, %left], [inttoptr (i64 1 to ptr), %right], [%id, %first]
+  %again = phi i1 [true, %left], [true, %right], [false, %first]
+  br i1 %again, label %first, label %exit
+first:
+  call void @__quantum__qis__mz__body(ptr null, ptr %id)
+  br label %loop
+exit:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr %id)
+  %v = call i1 @__quantum__rt__read_result(ptr %id)
+  call void @__quantum__rt__result_record_output(ptr %id, ptr @tag)
+  %z = zext i1 %v to i64
+  ret i64 %z"
+            ),
+            "",
+            false,
+            true,
+        );
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, 1);
+            assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
+            assert_eq!((rt.reads, rt.decrements), (2, 3));
+        }
+    }
+}
+
+#[test]
+fn entry_array_loaded_result_zero() {
+    let ll = qir(
+        r"entry:
+  %a = alloca [1 x ptr]
+  store ptr null, ptr %a
+  %id = load ptr, ptr %a
+  call void @__quantum__qis__mz__body(ptr null, ptr %id)
+  %value = call i1 @__quantum__rt__read_result(ptr %id)
+  %exit = zext i1 %value to i64
+  ret i64 %exit",
+        "",
+        false,
+        true,
+    );
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (1, 1));
+    }
+    assert_rejected(
+        &ll.replace(
+            "\"required_num_results\"=\"2\"",
+            "\"required_num_results\"=\"0\"",
+        ),
+        "Scalar result operations require at least one static result",
+    );
+    assert_rejected(
+        &ll.replace(
+            "read_result(ptr %id)",
+            "read_result(ptr inttoptr (i64 2 to ptr))",
+        ),
+        "Result index 2 exceeds required_num_results (2)",
+    );
+}
+
+#[test]
+fn entry_array_loaded_static_results_share_literal_slots() {
+    for (count, allocations) in [(2, 0), (256, 0), (257, 1)] {
+        let last = count - 1;
+        let ll = qir(
+            &format!(
+                r"entry:
+  %a = alloca [1 x ptr]
+  store ptr inttoptr (i64 {last} to ptr), ptr %a
+  %id = load ptr, ptr %a
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr %id)
+  %first = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {last} to ptr))
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 {last} to ptr))
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  call void @__quantum__rt__result_record_output(ptr %id, ptr null)
+  call void @__quantum__rt__result_record_output(ptr null, ptr @result_static)
+  %exit = zext i1 %first to i64
+  ret i64 %exit"
+            ),
+            "",
+            false,
+            true,
+        )
+        .replace("@tag =", "@result_static =")
+        .replace(
+            "\"required_num_results\"=\"2\"",
+            &format!("\"required_num_results\"=\"{count}\""),
+        );
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, 1);
+            assert_eq!(
+                rt.outputs,
+                vec![
+                    ("USER:RESULT:result_static".into(), vec![false]),
+                    ("USER:RESULT:out".into(), vec![true])
+                ]
+            );
+            assert_eq!((rt.reads, rt.decrements), (3, 3));
+            assert_eq!((rt.allocated, rt.freed), (allocations, allocations));
+        }
     }
 }
 

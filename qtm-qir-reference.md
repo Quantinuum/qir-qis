@@ -187,9 +187,11 @@ declare void @__quantum__rt__double_record_output(double, i8*)
 
 ### Static Results
 
-Entry-only scalar programs require constant result IDs. Loaded or selected result IDs are supported with result arrays or result operations in helpers.
+Loaded or selected static result IDs require `arrays=true` or result operations in helpers.
 
 Each scalar static result used exclusively in the entry point must be measured on every path leading to a read or output.
+
+With `arrays=true`, entry-only scalar operations may use loaded or selected static IDs. A computed ID can alias any literal ID, so these entries reserve one slot per declared result per invocation. Each access checks the ID against `required_num_results` before indexing. Reads and scalar outputs check for a prior measurement at runtime. Literal-only entries retain compile-time measurement checks and use SSA or compact slots even with `arrays=true`. Result-array output or result operations in helpers use the shared table.
 
 ### Dynamic Allocation and Arrays
 

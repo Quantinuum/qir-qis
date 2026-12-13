@@ -1361,8 +1361,9 @@ mod aux {
                     passthrough_calls,
                 )?;
             } else {
-                let local_result_slot = if let Some((slots, operand_index)) = local_results
-                    .zip(ResultOp::from_name(&fn_name).and_then(ResultOp::result_operand))
+                let local_result_slot = if let Some((slots, (access, operand_index))) =
+                    local_results
+                        .zip(ResultOp::from_name(&fn_name).and_then(ResultOp::scalar_access))
                 {
                     let Some(BasicValueEnum::PointerValue(result)) = instr
                         .get_operand(operand_index)
@@ -1372,7 +1373,7 @@ mod aux {
                     };
                     let builder = ctx.create_builder();
                     builder.position_before(&instr);
-                    Some(slots.slot(ctx, &builder, result)?)
+                    Some(slots.slot(ctx, module, &builder, result, access)?)
                 } else {
                     None
                 };
@@ -2032,10 +2033,8 @@ mod aux {
             "result_dynamic".to_string()
         } else if let Ok(index) = get_result_index(result_ptr) {
             format!("result_{index}")
-        } else if module.get_global(STATIC_RESULTS).is_some() {
-            "result_static".to_string()
         } else {
-            return Err("Cannot determine static result output label".to_string());
+            "result_static".to_string()
         };
         let (new_const, new_name) =
             build_result_global(ctx, &fallback_label, &fallback_label, "RESULT", None)?;
@@ -3377,7 +3376,9 @@ pub fn qir_to_qis(
 /// [`validate_qir`] still rejects those names (and `___*`).
 ///
 /// Entry-only scalar static results use invocation-local slots when the
-/// compiler cannot use its straight-line SSA path. Examples include branches,
+/// compiler cannot use its straight-line SSA path. With `arrays=true`, computed IDs
+/// require one slot per declared result, with bounds and measurement checks
+/// at runtime. Literal-only entries use compact slots for cases such as branches,
 /// overwriting an unread measurement, and returning with an unread measurement.
 /// Preserved native calls (including unknown `___*` calls) require `nounwind`
 /// before local slot cleanup. If helpers use shared static results, native
@@ -3400,8 +3401,8 @@ pub fn qir_to_qis(
 /// - `passthrough_calls` - External call names to preserve for downstream processing.
 ///
 /// # Errors
-/// Returns an error string when translation fails. Entry-only scalar static
-/// reads and output fail with `Expected measurement handle` if the compiler
+/// Returns an error string when translation fails. In literal-only scalar entries,
+/// static reads and outputs fail with `Expected measurement handle` if the compiler
 /// cannot prove a prior measurement on every path. This includes cases where
 /// analyzing correlated branches exceeds the search budget.
 /// An entry `musttail` requiring cleanup fails if the callee can reach a
