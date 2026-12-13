@@ -1438,32 +1438,66 @@ fn entry_scalar_result_calls(block: BasicBlock<'_>) -> Result<Vec<(ResultOp, u64
 
 type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<(ResultOp, u64)>)>;
 
-/// Check result order on the unconditional entry prefix. Lexical SSA also
-/// requires a return, lexical order of result calls, and no pending futures at
-/// overwrite or return.
+/// Each path to a read or output must first measure the same result ID.
+fn validate_entry_result_measurements<'ctx>(
+    entry: FunctionValue<'ctx>,
+    blocks: &ScalarCallsByBlock<'ctx>,
+) -> Result<(), String> {
+    use inkwell::values::Operand;
+
+    let mut measurements = HashMap::<u64, HashSet<_>>::new();
+    let mut early_uses = HashMap::<u64, HashSet<_>>::new();
+    for (&block, (_, calls)) in blocks {
+        for &(op, id) in calls {
+            if matches!(
+                op,
+                ResultOp::Measure | ResultOp::MeasureAlias | ResultOp::MeasureReset
+            ) {
+                measurements.entry(id).or_default().insert(block);
+            } else if matches!(op, ResultOp::Read | ResultOp::Output)
+                && !measurements
+                    .get(&id)
+                    .is_some_and(|sites| sites.contains(&block))
+            {
+                early_uses.entry(id).or_default().insert(block);
+            }
+        }
+    }
+    for (id, uses) in early_uses {
+        let sites = measurements.get(&id).ok_or("Expected measurement handle")?;
+        let mut work: Vec<_> = entry.get_first_basic_block().into_iter().collect();
+        let mut visited = HashSet::new();
+        while let Some(block) = work.pop() {
+            if uses.contains(&block) {
+                return Err("Expected measurement handle".into());
+            }
+            // Explore only paths on which this result is still unmeasured.
+            if !sites.contains(&block)
+                && visited.insert(block)
+                && let Some(terminator) = block.get_terminator()
+            {
+                work.extend(
+                    terminator
+                        .get_operands()
+                        .flatten()
+                        .filter_map(Operand::block),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lexical SSA requires a straight-line return, lexical order of result calls,
+/// and no pending futures at overwrite or return.
 fn entry_results_are_ssa_safe<'ctx>(
     entry: FunctionValue<'ctx>,
     blocks: &ScalarCallsByBlock<'ctx>,
-) -> Result<bool, String> {
+) -> bool {
     use inkwell::values::Operand;
 
     if blocks.is_empty() {
-        return Ok(true);
-    }
-    let calls = || blocks.values().flat_map(|(_, calls)| calls);
-    let measured: HashSet<_> = calls()
-        .filter(|(op, _)| {
-            matches!(
-                op,
-                ResultOp::Measure | ResultOp::MeasureAlias | ResultOp::MeasureReset
-            )
-        })
-        .map(|(_, id)| *id)
-        .collect();
-    if calls()
-        .any(|(op, id)| matches!(op, ResultOp::Read | ResultOp::Output) && !measured.contains(id))
-    {
-        return Err("Expected measurement handle".into());
+        return true;
     }
     let mut pending = HashMap::new();
     let mut overwritten = false;
@@ -1483,7 +1517,10 @@ fn entry_results_are_ssa_safe<'ctx>(
                         overwritten |= pending.insert(id, true) == Some(true);
                     }
                     ResultOp::Read | ResultOp::Output => {
-                        *pending.get_mut(&id).ok_or("Expected measurement handle")? = false;
+                        let Some(future) = pending.get_mut(&id) else {
+                            return false;
+                        };
+                        *future = false;
                     }
                     ResultOp::Allocate
                     | ResultOp::Release
@@ -1494,22 +1531,22 @@ fn entry_results_are_ssa_safe<'ctx>(
             }
         }
         let Some(terminator) = block.get_terminator() else {
-            return Ok(false);
+            return false;
         };
         let opcode = terminator.get_opcode();
         if opcode == InstructionOpcode::Return {
-            return Ok(lexical_order
+            return lexical_order
                 && seen_result_blocks == blocks.len()
                 && !overwritten
-                && !pending.values().any(|pending| *pending));
+                && !pending.values().any(|pending| *pending);
         }
         if opcode != InstructionOpcode::Br {
-            return Ok(false);
+            return false;
         }
         // A br's first operand is a block only for an unconditional branch.
         next = terminator.get_operand(0).and_then(Operand::block);
     }
-    Ok(false)
+    false
 }
 
 pub struct LocalResultSlots<'ctx> {
@@ -1623,9 +1660,10 @@ pub fn initialize_static_results<'ctx>(
                 blocks.insert(block, (blocks.len(), calls));
             }
         }
-        if entry_results_are_ssa_safe(entry, &blocks)? {
+        if entry_results_are_ssa_safe(entry, &blocks) {
             return Ok(None);
         }
+        validate_entry_result_measurements(entry, &blocks)?;
         // Entry-only scalar results belong to the invocation, even when
         // other resources (such as static qubits) use shared storage.
         let mut ids: Vec<_> = blocks

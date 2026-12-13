@@ -1083,6 +1083,48 @@ fn unmeasured_entry_results_keep_the_translation_error() {
 }
 
 #[test]
+fn entry_results_require_a_measurement_on_every_path_to_a_join() {
+    for operation in [
+        "%value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))",
+        "call void @__quantum__rt__result_record_output(ptr inttoptr (i64 1 to ptr), ptr @tag)",
+    ] {
+        for then_body in [
+            "",
+            "call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))",
+        ] {
+            let ll = qir(
+                &format!(
+                    "entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  %cond = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %cond, label %then, label %else
+then:
+  {then_body}
+  br label %join
+else:
+  br label %join
+join:
+  {operation}
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))
+  ret i64 0"
+                ),
+                "",
+                false,
+                false,
+            );
+            let bc = qir_ll_to_bc(&ll).unwrap();
+            validate_qir(&bc, None).unwrap();
+            for level in [0, 2] {
+                let error = qir_to_qis(&bc, level, "native", None)
+                    .map(|_| ())
+                    .expect_err("the join can be reached without a prior measurement");
+                assert_eq!(error, "Expected measurement handle");
+            }
+        }
+    }
+}
+
+#[test]
 fn straight_line_pending_overwrites_and_unread_exits_use_storage() {
     for (body, reads, decrements, outputs) in [
         (
