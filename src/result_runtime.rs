@@ -8,6 +8,7 @@
 )]
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use inkwell::{
     AddressSpace, IntPredicate,
@@ -1438,13 +1439,92 @@ fn entry_scalar_result_calls(block: BasicBlock<'_>) -> Result<Vec<(ResultOp, u64
 
 type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<(ResultOp, u64)>)>;
 
+fn result_cfg_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
+    block.get_terminator().into_iter().flat_map(|terminator| {
+        terminator
+            .get_operands()
+            .flatten()
+            .filter_map(inkwell::values::Operand::block)
+    })
+}
+
+/// Cooper–Harvey–Kennedy immediate dominators, followed by a tree walk that
+/// makes each dominance query a range containment check.
+fn result_dominance_ranges(entry: BasicBlock<'_>) -> Option<HashMap<BasicBlock<'_>, Range<usize>>> {
+    let mut predecessors = HashMap::<_, Vec<_>>::new();
+    let mut visited = HashSet::new();
+    let mut order = Vec::new();
+    let mut work = vec![(entry, false)];
+    while let Some((block, finished)) = work.pop() {
+        if finished {
+            order.push(block);
+        } else if visited.insert(block) {
+            work.push((block, true));
+            for successor in result_cfg_successors(block) {
+                predecessors.entry(successor).or_default().push(block);
+                work.push((successor, false));
+            }
+        }
+    }
+    order.reverse();
+    let ranks: HashMap<_, _> = order
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(rank, block)| (block, rank))
+        .collect();
+    let mut parents = HashMap::from([(entry, entry)]);
+    loop {
+        let mut changed = false;
+        for block in order.iter().copied().skip(1) {
+            let mut incoming = predecessors.get(&block)?.iter().copied();
+            let mut parent = incoming.find(|pred| parents.contains_key(pred))?;
+            for mut pred in incoming {
+                if !parents.contains_key(&pred) {
+                    continue;
+                }
+                // Walk up the two dominator chains in reverse postorder.
+                while pred != parent {
+                    if ranks.get(&pred)? > ranks.get(&parent)? {
+                        pred = *parents.get(&pred)?;
+                    } else {
+                        parent = *parents.get(&parent)?;
+                    }
+                }
+            }
+            changed |= parents.insert(block, parent) != Some(parent);
+        }
+        if !changed {
+            break;
+        }
+    }
+    parents.remove(&entry);
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for (block, parent) in parents {
+        children.entry(parent).or_default().push(block);
+    }
+    let mut ranges = HashMap::<_, Range<usize>>::new();
+    work.push((entry, false));
+    while let Some((block, finished)) = work.pop() {
+        let index = ranges.len();
+        if finished {
+            ranges.get_mut(&block)?.end = index;
+        } else {
+            ranges.insert(block, index..index);
+            work.push((block, true));
+            if let Some(children) = children.get(&block) {
+                work.extend(children.iter().map(|child| (*child, false)));
+            }
+        }
+    }
+    Some(ranges)
+}
+
 /// Each path to a read or output must first measure the same result ID.
 fn validate_entry_result_measurements<'ctx>(
     entry: FunctionValue<'ctx>,
     blocks: &ScalarCallsByBlock<'ctx>,
 ) -> Result<(), String> {
-    use inkwell::values::Operand;
-
     let mut measurements = HashMap::<u64, HashSet<_>>::new();
     let mut early_uses = HashMap::<u64, HashSet<_>>::new();
     for (&block, (_, calls)) in blocks {
@@ -1463,25 +1543,43 @@ fn validate_entry_result_measurements<'ctx>(
             }
         }
     }
+    let entry = entry.get_first_basic_block().ok_or("Missing entry block")?;
+    let mut dominance = None;
     for (id, uses) in early_uses {
         let sites = measurements.get(&id).ok_or("Expected measurement handle")?;
-        let mut work: Vec<_> = entry.get_first_basic_block().into_iter().collect();
+        if sites.len() == 1
+            && let Some(site) = sites.iter().next()
+        {
+            if *site == entry {
+                if uses.contains(site) {
+                    return Err("Expected measurement handle".into());
+                }
+                continue;
+            }
+            let ranges = dominance
+                .get_or_insert_with(|| result_dominance_ranges(entry))
+                .as_ref()
+                .ok_or("Failed to compute result dominance")?;
+            let measurement_range = ranges.get(site);
+            if uses.iter().any(|block| {
+                ranges.get(block).is_some_and(|use_range| {
+                    block == site
+                        || !measurement_range.is_some_and(|range| range.contains(&use_range.start))
+                })
+            }) {
+                return Err("Expected measurement handle".into());
+            }
+            continue;
+        }
+        let mut work = vec![entry];
         let mut visited = HashSet::new();
         while let Some(block) = work.pop() {
             if uses.contains(&block) {
                 return Err("Expected measurement handle".into());
             }
             // Explore only paths on which this result is still unmeasured.
-            if !sites.contains(&block)
-                && visited.insert(block)
-                && let Some(terminator) = block.get_terminator()
-            {
-                work.extend(
-                    terminator
-                        .get_operands()
-                        .flatten()
-                        .filter_map(Operand::block),
-                );
+            if !sites.contains(&block) && visited.insert(block) {
+                work.extend(result_cfg_successors(block));
             }
         }
     }

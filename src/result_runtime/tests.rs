@@ -1125,6 +1125,74 @@ join:
 }
 
 #[test]
+fn single_measurement_must_dominate_a_loop_read() {
+    for bypass_target in ["measure", "loop"] {
+        let ll = qir(
+            &format!(
+                "entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  %cond = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %cond, label %measure, label %bypass
+bypass:
+  br label %{bypass_target}
+measure:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 1 to ptr))
+  br label %loop
+loop:
+  call void @__quantum__rt__result_record_output(ptr inttoptr (i64 1 to ptr), ptr @tag)
+  br i1 false, label %loop, label %exit
+exit:
+  ret i64 0"
+            ),
+            "",
+            false,
+            false,
+        );
+        for level in [0, 2] {
+            if bypass_target == "measure" {
+                let rt = execute(&ll, level, None, 0);
+                assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
+                assert_eq!((rt.reads, rt.decrements), (2, 2));
+            } else {
+                let bc = qir_ll_to_bc(&ll).unwrap();
+                validate_qir(&bc, None).unwrap();
+                let error = qir_to_qis(&bc, level, "native", None)
+                    .map(|_| ())
+                    .expect_err("the first loop iteration can bypass the sole measurement");
+                assert_eq!(error, "Expected measurement handle");
+            }
+        }
+    }
+}
+
+#[test]
+fn single_measurement_does_not_dominate_a_loop_with_a_second_entry() {
+    let ll = qir(
+        r"entry:
+  br i1 true, label %measure, label %bypass
+measure:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  br label %read
+read:
+  %value = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %value, label %bypass, label %exit
+bypass:
+  br label %read
+exit:
+  ret i64 0",
+        "",
+        false,
+        false,
+    );
+    let bc = qir_ll_to_bc(&ll).unwrap();
+    validate_qir(&bc, None).unwrap();
+    let error = qir_to_qis(&bc, 0, "native", None)
+        .map(|_| ())
+        .expect_err("a second entry to the loop bypasses the measurement");
+    assert_eq!(error, "Expected measurement handle");
+}
+
+#[test]
 fn straight_line_pending_overwrites_and_unread_exits_use_storage() {
     for (body, reads, decrements, outputs) in [
         (
