@@ -1473,6 +1473,11 @@ fn result_dominance_ranges(entry: BasicBlock<'_>) -> Option<HashMap<BasicBlock<'
         .enumerate()
         .map(|(rank, block)| (block, rank))
         .collect();
+    for incoming in predecessors.values_mut() {
+        // Merge later reverse-postorder predecessors first to avoid repeated
+        // walks of long, overlapping dominator chains at shared exits.
+        incoming.sort_unstable_by_key(|pred| std::cmp::Reverse(ranks.get(pred)));
+    }
     let mut parents = HashMap::from([(entry, entry)]);
     loop {
         let mut changed = false;
