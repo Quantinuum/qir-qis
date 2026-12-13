@@ -937,6 +937,86 @@ fn heap_backed_result_entries_require_nounwind_for_forwarded_calls() {
 }
 
 #[test]
+fn stack_backed_results_check_native_calls_in_shared_helpers() {
+    for attrs in ["", " nounwind"] {
+        let ll = qir(
+            r"entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  call void @left()
+  call void @right()
+  ret i64 0",
+            &format!(
+                "declare void @foreign(){attrs}
+define void @left() {{
+  call void @shared()
+  ret void
+}}
+define void @right() {{
+  call void @shared()
+  ret void
+}}
+define void @shared() {{
+  call void @foreign()
+  ret void
+}}"
+            ),
+            false,
+            false,
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        validate_qir(&bc, None).unwrap();
+        let result = crate::qir_to_qis_with_passthrough_calls(&bc, 0, "native", None, &["foreign"]);
+        if attrs.is_empty() {
+            let error = result
+                .map(|_| ())
+                .expect_err("native call can unwind past stack-backed result cleanup");
+            assert_eq!(
+                error,
+                "Pass-through function `foreign` must be nounwind with local static results"
+            );
+        } else {
+            let output = result.unwrap();
+            let context = Context::create();
+            let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "shared_helpers");
+            let module = Module::parse_bitcode_from_buffer(&buffer, &context).unwrap();
+            module.verify().unwrap();
+            assert!(
+                module
+                    .get_function("qir_qis.clear_static_results")
+                    .is_some()
+            );
+            assert!(module.get_function("heap_alloc").is_none());
+        }
+    }
+}
+
+#[test]
+fn callbr_is_rejected_before_lowering_pending_static_results() {
+    let ll = qir(
+        r#"entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  callbr void asm sideeffect "", "!i"() to label %fallthrough [label %indirect]
+fallthrough:
+  ret i64 0
+indirect:
+  ret i64 0"#,
+        "",
+        false,
+        false,
+    );
+    let bc = qir_ll_to_bc(&ll).unwrap();
+    let diagnostic = "Unsupported LLVM instruction: callbr";
+    let error = validate_qir(&bc, None).expect_err("callbr is outside supported QIR");
+    assert!(error.contains(diagnostic), "{error}");
+    assert_eq!(
+        qir_to_qis(&bc, 0, "native", None)
+            .map(|_| ())
+            .expect_err("callbr must be rejected before lowering"),
+        diagnostic
+    );
+}
+
+#[test]
 fn invokes_are_rejected_before_lowering_pending_static_results() {
     let count = super::STACK_RESULT_SLOTS + 1;
     let base = unread_static_measurements(count, false).replace(
@@ -1519,12 +1599,20 @@ exit:
         false,
         false,
     );
-    let bc = qir_ll_to_bc(&ll).unwrap();
-    validate_qir(&bc, None).unwrap();
-    let error = qir_to_qis(&bc, 0, "native", None)
-        .map(|_| ())
-        .expect_err("a second entry to the loop bypasses the measurement");
-    assert_eq!(error, "Expected measurement handle");
+    // One successor order requires another dominator pass before the
+    // second entry to the loop is reflected in its immediate dominator.
+    let reversed = ll.replace(
+        "br i1 true, label %measure, label %bypass",
+        "br i1 false, label %bypass, label %measure",
+    );
+    for ll in [ll, reversed] {
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        validate_qir(&bc, None).unwrap();
+        let error = qir_to_qis(&bc, 0, "native", None)
+            .map(|_| ())
+            .expect_err("a second entry to the loop bypasses the measurement");
+        assert_eq!(error, "Expected measurement handle");
+    }
 }
 
 #[test]
@@ -2144,6 +2232,75 @@ entry:
 
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+    #[test]
+    fn dominance_ranges_match_reachability_with_a_block_removed(
+        edges in proptest::collection::vec(
+            (proptest::option::of(1_usize..6), proptest::option::of(1_usize..6)),
+            6
+        )
+    ) {
+        use proptest::test_runner::TestCaseError;
+
+        let context = Context::create();
+        let module = context.create_module("dominance");
+        let ty = context.void_type().fn_type(&[context.bool_type().into()], false);
+        let function = module.add_function("cfg", ty, None);
+        let condition = function.get_first_param().unwrap().into_int_value();
+        let blocks: Vec<_> = edges
+            .iter()
+            .map(|_| context.append_basic_block(function, "block"))
+            .collect();
+        let target = |index| {
+            blocks.get(index).copied()
+                .ok_or_else(|| TestCaseError::fail("generated invalid branch target"))
+        };
+        let builder = context.create_builder();
+        for (&block, &(left, right)) in blocks.iter().zip(&edges) {
+            builder.position_at_end(block);
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    builder.build_conditional_branch(
+                        condition,
+                        target(left)?,
+                        target(right)?,
+                    ).unwrap();
+                }
+                (Some(next), None) | (None, Some(next)) => {
+                    builder.build_unconditional_branch(target(next)?).unwrap();
+                }
+                (None, None) => {
+                    builder.build_return(None).unwrap();
+                }
+            }
+        }
+        module.verify().unwrap();
+
+        let reachable_without = |removed| {
+            let mut visited = HashSet::new();
+            let mut work = vec![0];
+            while let Some(block) = work.pop() {
+                if Some(block) != removed && visited.insert(block) {
+                    let (left, right) = edges.get(block)
+                        .ok_or_else(|| TestCaseError::fail("generated invalid branch target"))?;
+                    work.extend(left.iter().chain(right.iter()).copied());
+                }
+            }
+            Ok::<_, TestCaseError>(visited)
+        };
+        let ranges = super::result_dominance_ranges(*blocks.first().unwrap()).unwrap();
+        let reachable = reachable_without(None)?;
+        for (index, block) in blocks.iter().enumerate() {
+            proptest::prop_assert_eq!(ranges.contains_key(block), reachable.contains(&index));
+            let without_block = reachable_without(Some(index))?;
+            for (other_index, other) in blocks.iter().enumerate() {
+                let dominates = ranges.get(block).zip(ranges.get(other))
+                    .is_some_and(|(range, other)| range.contains(&other.start));
+                let expected = reachable.contains(&other_index) && !without_block.contains(&other_index);
+                proptest::prop_assert_eq!(dominates, expected, "blocks {} and {} in {:?}", index, other_index, edges);
+            }
+        }
+    }
 
     #[test]
     fn sparse_static_result_ids_use_compact_slot_offsets(

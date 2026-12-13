@@ -181,12 +181,13 @@ pub fn validate_call_graph(module: &Module<'_>) -> Result<(), String> {
     let mut callees = HashMap::<_, Vec<_>>::new();
     for caller in module.get_functions() {
         for block in caller.get_basic_blocks() {
-            // Invokes bypass ordinary call lowering and return-path cleanup.
-            if block
-                .get_terminator()
-                .is_some_and(|term| term.get_opcode() == InstructionOpcode::Invoke)
-            {
+            // The call graph and lowering only support ordinary calls.
+            let terminator = block.get_terminator().map(InstructionValue::get_opcode);
+            if terminator == Some(InstructionOpcode::Invoke) {
                 return Err("Unsupported LLVM instruction: invoke".into());
+            }
+            if terminator == Some(InstructionOpcode::CallBr) {
+                return Err("Unsupported LLVM instruction: callbr".into());
             }
             for instruction in block.get_instructions() {
                 if let Ok(call) = CallSiteValue::try_from(instruction) {
@@ -1566,12 +1567,7 @@ pub fn validate_local_result_passthrough_calls(
             .filter(|block| reachable.contains_key(block))
         {
             for instruction in block.get_instructions() {
-                let call = if let Ok(call) = CallSiteValue::try_from(instruction) {
-                    call
-                } else if instruction.get_opcode() == InstructionOpcode::CallBr {
-                    // SAFETY: CallBr is an LLVM CallBase instruction.
-                    unsafe { CallSiteValue::new(instruction.as_value_ref()) }
-                } else {
+                let Ok(call) = CallSiteValue::try_from(instruction) else {
                     continue;
                 };
                 if let Some(callee) = call.get_called_fn_value() {

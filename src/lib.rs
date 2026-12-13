@@ -3388,6 +3388,17 @@ pub fn qir_to_qis(
 /// Also supports allow-listed unknown `__quantum__qis__*` / `__quantum__rt__*` externals;
 /// [`validate_qir`] still rejects those names (and `___*`).
 ///
+/// Entry-only scalar static results use invocation-local slots when the
+/// compiler cannot use its straight-line SSA path. Examples include branches,
+/// overwriting an unread measurement, and returning with an unread measurement.
+/// When those slots are needed, explicitly allow-listed native calls reachable
+/// from the entry require `nounwind` on the call or callee. Calls tagged
+/// `wasm` or `cudaq-fnid` are handled by downstream adapters and may omit it.
+/// The downstream ABI requires normal return when the host continues execution
+/// and excludes unwinding across the entry and nonlocal exits such as `longjmp`.
+/// More than 256 invocation-local slots require the downstream
+/// `heap_alloc(i64) -> ptr` and `heap_free(ptr) -> void` functions.
+///
 /// # Arguments
 /// - `bc_bytes` - The QIR bytes to translate.
 /// - `opt_level` - The optimization level to use (0-3). Platform defaults are
@@ -3399,7 +3410,9 @@ pub fn qir_to_qis(
 /// - `passthrough_calls` - External call names to preserve for downstream processing.
 ///
 /// # Errors
-/// Returns an error string if the translation fails.
+/// Returns an error string when translation fails, including when an
+/// allow-listed native call lacks the required `nounwind` annotation or
+/// the input uses unsupported `invoke` or `callbr` instructions.
 #[allow(
     clippy::too_many_lines,
     reason = "ordered translation pipeline keeps validation, storage initialization, lowering, and cleanup together"
