@@ -786,6 +786,64 @@ fn local_result_tables_use_heap_above_stack_budget() {
 }
 
 #[test]
+fn static_result_storage_preserves_leading_entry_phi() {
+    let ll = qir(
+        r"entry:
+  %unused = phi i64
+  %q = call ptr @__quantum__rt__qubit_allocate(ptr null)
+  call void @__quantum__qis__mz__body(ptr %q, ptr null)
+  call void @__quantum__rt__qubit_release(ptr %q)
+  ret i64 0",
+        "declare ptr @__quantum__rt__qubit_allocate(ptr)\ndeclare void @__quantum__rt__qubit_release(ptr)",
+        false,
+        false,
+    )
+    .replace(
+        "\"dynamic_qubit_management\", i1 false",
+        "\"dynamic_qubit_management\", i1 true",
+    );
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (0, 1));
+    }
+}
+
+#[test]
+fn result_free_block_reordering_keeps_the_ssa_fast_path_above_stack_budget() {
+    let count = super::STACK_RESULT_SLOTS + 1;
+    let mut body = String::from("entry:\n");
+    for id in 0..count {
+        writeln!(
+            body,
+            "  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 {id} to ptr))\n  %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))"
+        )
+        .unwrap();
+    }
+    body.push_str("  br label %middle\nexit:\n  ret i64 0\nmiddle:\n  br label %exit");
+    let ll = qir(&body, "", false, false).replace(
+        "\"required_num_results\"=\"2\"",
+        &format!("\"required_num_results\"=\"{count}\""),
+    );
+    let bc = qir_ll_to_bc(&ll).unwrap();
+    validate_qir(&bc, None).unwrap();
+    let output = qir_to_qis(&bc, 0, "native", None).unwrap();
+    let ctx = Context::create();
+    let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "result_free_blocks");
+    let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+    module.verify().unwrap();
+    assert!(module.get_function("heap_alloc").is_none());
+    assert!(module.get_function("heap_free").is_none());
+    assert!(module.get_function("qir_qis.result_set_pending").is_none());
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!(
+            (rt.reads, rt.decrements, rt.allocated),
+            (count as usize, count as usize, 0)
+        );
+    }
+}
+
+#[test]
 fn straight_line_static_results_keep_the_ssa_fast_path() {
     let ll = qir(
         r"entry:
@@ -1008,6 +1066,8 @@ fn unmeasured_entry_results_keep_the_translation_error() {
             "br i1 true, label %yes, label %no\nyes:\n ret i64 0\nno:\n ret i64 0",
             "call void @__quantum__qis__mz__body(ptr null, ptr null)\n ret i64 0",
             "call void @__quantum__qis__mz__body(ptr null, ptr null)\n unreachable",
+            "call void @__quantum__qis__mz__body(ptr null, ptr null)\n br i1 true, label %yes, label %no\nyes:\n ret i64 0\nno:\n ret i64 0",
+            "br label %measure\nexit:\n ret i64 0\nmeasure:\n call void @__quantum__qis__mz__body(ptr null, ptr null)\n br label %exit",
         ] {
             let ll = qir(&format!("entry:\n {operation}\n {exit}"), "", false, false);
             let bc = qir_ll_to_bc(&ll).unwrap();
