@@ -3475,13 +3475,16 @@ pub fn qir_to_qis_with_passthrough_calls(
         return Err(validation_errors.join("; "));
     }
 
-    crate::result_runtime::remove_unreachable_scalar_result_calls(
+    let mut original_calls = crate::result_runtime::snapshot_calls(&module);
+    // Dead result calls still identify functions whose effects can change during lowering.
+    crate::result_runtime::clear_result_effect_attributes(&ctx, &module, &original_calls);
+    if crate::result_runtime::remove_unreachable_scalar_result_calls(
         &module,
         entry_fn,
         capability_flags,
-    )?;
-    let mut original_calls = crate::result_runtime::snapshot_calls(&module);
-    crate::result_runtime::clear_result_effect_attributes(&ctx, &module, &original_calls);
+    )? {
+        original_calls = crate::result_runtime::snapshot_calls(&module);
+    }
 
     log::trace!("Entry function: {entry_fn_name}");
     let new_name = format!("___user_qir_{entry_fn_name}");

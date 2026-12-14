@@ -1490,7 +1490,8 @@ pub fn remove_unreachable_scalar_result_calls(
     module: &Module<'_>,
     entry: FunctionValue<'_>,
     flags: crate::aux::CapabilityFlags,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut removed = false;
     if !flags.dynamic_result_management
         && let Some(first) = entry.get_first_basic_block()
         && first.get_next_basic_block().is_some()
@@ -1520,10 +1521,11 @@ pub fn remove_unreachable_scalar_result_calls(
                 }
                 // Keep other calls available to normal lowering and its diagnostics.
                 instruction.erase_from_basic_block();
+                removed = true;
             }
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 pub fn validate_local_result_passthrough_calls(
@@ -1729,31 +1731,86 @@ fn validate_entry_result_measurements<'ctx>(
         sites.sort_unstable_by_key(BasicBlock::as_mut_ptr);
         uses_by_sites.entry(sites).or_default().extend(uses);
     }
-    let mut predecessors = None;
-    for (sites, uses) in uses_by_sites {
-        if uses.contains(&entry) {
-            return Err("Expected measurement handle".into());
+    validate_grouped_measurement_paths(entry, uses_by_sites.into_iter())
+}
+
+#[allow(
+    clippy::indexing_slicing,
+    reason = "all block indices address arrays sized to the same reachable CFG"
+)]
+fn validate_grouped_measurement_paths<'ctx>(
+    entry: BasicBlock<'ctx>,
+    groups: impl Iterator<Item = (Vec<BasicBlock<'ctx>>, HashSet<BasicBlock<'ctx>>)>,
+) -> Result<(), String> {
+    let mut groups = groups.peekable();
+    if groups.peek().is_none() {
+        return Ok(());
+    }
+
+    let function = entry.get_parent().ok_or("Missing parent of entry block")?;
+    let mut reachable = reachable_result_predecessors(entry);
+    let blocks: Vec<_> = function
+        .get_basic_blocks()
+        .into_iter()
+        .filter_map(|block| reachable.remove(&block).map(|incoming| (block, incoming)))
+        .collect();
+    let indices: HashMap<_, _> = blocks
+        .iter()
+        .enumerate()
+        .map(|(index, (block, _))| (*block, index))
+        .collect();
+    let entry_index = indices[&entry];
+    let predecessors: Vec<Vec<_>> = blocks
+        .into_iter()
+        .map(|(_, incoming)| incoming.into_iter().map(|block| indices[&block]).collect())
+        .collect();
+
+    let mut pending = vec![0; predecessors.len()];
+    let mut unexplored = vec![u64::MAX; predecessors.len()];
+    let mut work = Vec::new();
+    let enqueue = |block, mask, pending: &mut [u64], work: &mut Vec<usize>| {
+        let queued = &mut pending[block];
+        if *queued == 0 {
+            work.push(block);
         }
-        let predecessors = predecessors.get_or_insert_with(|| reachable_result_predecessors(entry));
-        let sites: HashSet<_> = sites.into_iter().collect();
-        // Start before the use block: a later measurement in the same block
-        // does not satisfy this use, but a measurement on a predecessor can.
-        let mut work: Vec<_> = uses
-            .iter()
-            .filter_map(|block| predecessors.get(block))
-            .flatten()
-            .copied()
-            .collect();
-        let mut visited = HashSet::new();
+        *queued |= mask;
+    };
+    // A word tracks unmeasured paths for a batch of site groups. Bits stop
+    // propagating at a measurement or after they have visited a block.
+    while groups.peek().is_some() {
+        unexplored.fill(u64::MAX);
+        for (bit, (sites, uses)) in (0..u64::BITS).zip(groups.by_ref()) {
+            let mask = 1_u64.rotate_left(bit);
+            for site in sites {
+                if let Some(&index) = indices.get(&site) {
+                    unexplored[index] &= !mask;
+                }
+            }
+            for use_block in uses {
+                let Some(&index) = indices.get(&use_block) else {
+                    continue;
+                };
+                if index == entry_index {
+                    return Err("Expected measurement handle".into());
+                }
+                // Start before the use block so a later measurement in that
+                // block cannot satisfy the use.
+                for &predecessor in &predecessors[index] {
+                    enqueue(predecessor, mask, &mut pending, &mut work);
+                }
+            }
+        }
         while let Some(block) = work.pop() {
-            if sites.contains(&block) || !visited.insert(block) {
+            let mask = std::mem::take(&mut pending[block]) & unexplored[block];
+            if mask == 0 {
                 continue;
             }
-            if block == entry {
+            if block == entry_index {
                 return Err("Expected measurement handle".into());
             }
-            if let Some(incoming) = predecessors.get(&block) {
-                work.extend(incoming.iter().copied());
+            unexplored[block] &= !mask;
+            for &predecessor in &predecessors[block] {
+                enqueue(predecessor, mask, &mut pending, &mut work);
             }
         }
     }

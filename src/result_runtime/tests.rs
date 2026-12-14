@@ -901,6 +901,60 @@ fn unreachable_static_measurements_do_not_allocate_result_slots() {
 }
 
 #[test]
+fn unreachable_measurements_do_not_make_the_entry_call_removable() {
+    let ll = qir(
+        r"entry:
+  ret i64 0
+dead:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  unreachable",
+        "",
+        false,
+        false,
+    )
+    .replacen(
+        "\"entry_point\"",
+        "noinline nounwind willreturn memory(none) \"entry_point\"",
+        1,
+    );
+    let bc = qir_ll_to_bc(&ll).unwrap();
+    validate_qir(&bc, None).unwrap();
+    for level in [2, 0] {
+        let output = qir_to_qis(&bc, level, test_target(level), None).unwrap();
+        let ctx = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "entry_effects");
+        let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+        if level == 0 {
+            let entry = module.get_function("___user_qir_entry").unwrap();
+            for effect in ["memory", "willreturn"] {
+                assert!(
+                    entry
+                        .get_enum_attribute(
+                            AttributeLoc::Function,
+                            Attribute::get_named_enum_kind_id(effect),
+                        )
+                        .is_none(),
+                    "entry still promises {effect} after lowering"
+                );
+            }
+        }
+        let qmain = module.get_function("qmain").unwrap();
+        assert!(
+            qmain
+                .get_basic_blocks()
+                .into_iter()
+                .flat_map(inkwell::basic_block::BasicBlock::get_instructions)
+                .filter_map(
+                    |instruction| inkwell::values::CallSiteValue::try_from(instruction).ok()
+                )
+                .filter_map(inkwell::values::CallSiteValue::get_called_fn_value)
+                .any(|callee| callee.get_name().to_bytes() == b"___user_qir_entry"),
+            "qmain must invoke the entry to allocate and release its static qubits"
+        );
+    }
+}
+
+#[test]
 fn unreachable_measurements_do_not_hide_unsupported_calls() {
     for measurement in [
         "",
@@ -1607,12 +1661,15 @@ done:
     assert_eq!(successors.first().unwrap().get_name().to_bytes(), b"done");
 }
 
-#[test]
-fn consecutive_diamonds_validate_each_result_at_its_join() {
-    let count = 128;
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+fn consecutive_diamonds_validate_results_at_the_join_or_exit(#[case] read_at_exit: bool) {
+    let count = 129;
     let mut body = String::from("entry:\n br label %diamond0\n");
+    let mut exit_reads = String::new();
     for id in 0..count {
-        let br = if id == 0 {
+        let br = if id == 0 || read_at_exit {
             "true".into()
         } else {
             format!("%r{}", id - 1)
@@ -1629,14 +1686,29 @@ fn consecutive_diamonds_validate_each_result_at_its_join() {
             )
             .unwrap();
         }
+        writeln!(body, "join{id}:").unwrap();
+        let reads = if read_at_exit {
+            &mut exit_reads
+        } else {
+            &mut body
+        };
         writeln!(
-            body,
-            "join{id}:\n %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))\n br label %diamond{}",
-            id + 1
+            reads,
+            " %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))"
         )
         .unwrap();
+        writeln!(body, " br label %diamond{}", id + 1).unwrap();
     }
-    writeln!(body, "diamond{count}:\n ret i64 0").unwrap();
+    writeln!(body, "diamond{count}:").unwrap();
+    if read_at_exit {
+        writeln!(
+            body,
+            " br i1 true, label %read_all, label %read_first\nread_all:\n{exit_reads} ret i64 0\nread_first:\n %first = call i1 @__quantum__rt__read_result(ptr null)\n ret i64 0"
+        )
+        .unwrap();
+    } else {
+        body.push_str(" ret i64 0");
+    }
     let ll = qir(&body, "", false, false).replace(
         "\"required_num_results\"=\"2\"",
         &format!("\"required_num_results\"=\"{count}\""),
@@ -1644,6 +1716,20 @@ fn consecutive_diamonds_validate_each_result_at_its_join() {
     for level in [0, 2] {
         let rt = execute(&ll, level, None, 0);
         assert_eq!((rt.reads, rt.decrements), (count, count));
+    }
+    if read_at_exit {
+        // Keep both measurement sites and add one CFG path that bypasses them.
+        let bypassed = ll.replacen(
+            "left0:\n",
+            "left0:\n br i1 true, label %measure0, label %join0\nmeasure0:\n",
+            1,
+        );
+        let bc = qir_ll_to_bc(&bypassed).unwrap();
+        validate_qir(&bc, None).unwrap();
+        assert_eq!(
+            qir_to_qis(&bc, 0, "native", None).unwrap_err(),
+            "Expected measurement handle"
+        );
     }
 }
 
