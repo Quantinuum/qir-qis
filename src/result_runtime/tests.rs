@@ -44,6 +44,7 @@ struct Runtime {
     next_qubit: u64,
     live_qubits: HashSet<u64>,
     outputs: Vec<(String, Vec<bool>)>,
+    int_outputs: Vec<(String, u64)>,
     errors: Vec<String>,
     reenter_on_qubit_release: bool,
     entry: Option<unsafe extern "C" fn() -> u64>,
@@ -154,6 +155,9 @@ fn label(ptr: *const u8, len: u64) -> String {
 }
 extern "C" fn print_bool(tag: *const u8, len: u64, value: bool) {
     RUNTIME.with_borrow_mut(|rt| rt.outputs.push((label(tag, len), vec![value])));
+}
+extern "C" fn print_int(tag: *const u8, len: u64, value: u64) {
+    RUNTIME.with_borrow_mut(|rt| rt.int_outputs.push((label(tag, len), value)));
 }
 #[repr(C, packed)]
 struct BoolArray {
@@ -578,6 +582,7 @@ fn execute_inner(
         ("___reset", noop_qubit as *const () as usize),
         ("print_bool", print_bool as *const () as usize),
         ("print_bool_arr", print_array as *const () as usize),
+        ("print_int", print_int as *const () as usize),
         ("___rxy", rxy as *const () as usize),
         ("___rz", rz as *const () as usize),
         ("___rzz", rzz as *const () as usize),
@@ -1845,6 +1850,46 @@ measure:
         assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
         assert_eq!((rt.reads, rt.decrements), (1, 1));
     }
+}
+
+#[rstest::rstest]
+#[case("tuple", "USER:QIRTUPLE:out")]
+#[case("array", "USER:QIRARRAY:out")]
+fn reordered_straight_line_outputs_keep_shared_tag_schemas(
+    #[case] kind: &str,
+    #[case] aggregate_tag: &str,
+    #[values(false, true)] split_output: bool,
+    #[values(0, 2)] level: u32,
+) {
+    let marker = format!("call void @__quantum__rt__{kind}_record_output(i64 1, ptr @tag)");
+    let (before_scalar, in_predecessor) = if split_output {
+        ("", marker.as_str())
+    } else {
+        (marker.as_str(), "")
+    };
+    let ll = qir(
+        &format!(
+            r"entry:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  br label %measure
+scalar:
+  {before_scalar}
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  ret i64 0
+measure:
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))
+  %other = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  {in_predecessor}
+  br label %scalar"
+        ),
+        &format!("declare void @__quantum__rt__{kind}_record_output(i64, ptr)"),
+        false,
+        true,
+    );
+    let rt = execute(&ll, level, None, 0);
+    assert_eq!(rt.int_outputs, vec![(aggregate_tag.into(), 1)]);
+    assert_eq!(rt.outputs, vec![("USER:RESULT:out".into(), vec![true])]);
+    assert_eq!((rt.reads, rt.decrements), (2, 2));
 }
 
 #[test]

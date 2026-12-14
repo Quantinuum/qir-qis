@@ -1589,7 +1589,8 @@ pub(crate) fn native_qir_to_qis_call<'a>(
 }
 
 /// Handles the output of a tuple or array by creating a new global variable
-/// and recording the output.
+/// and recording the output. The original mapping stays available to scalar
+/// results that reuse the same input tag.
 ///
 /// # Errors
 /// Returns an error if the output cannot be handled.
@@ -1648,7 +1649,6 @@ pub fn handle_tuple_or_array_output<'a, S: BuildHasher>(
     new_global.set_initializer(&new_const);
     new_global.set_linkage(inkwell::module::Linkage::Private);
     new_global.set_constant(true);
-    global_mapping.insert(old_name, new_global);
 
     let param_types = &[
         ctx.ptr_type(AddressSpace::default()).into(),
@@ -2345,16 +2345,10 @@ merge:
             )
             .unwrap();
 
-            // Check that output global mapping was updated
-            let new_global = &global_mapping[&format!("{name}_array")];
-            let new_name = new_global
-                .get_name()
-                .to_str()
-                .expect("updated global name should be utf8");
-            assert!(new_name.starts_with("res_"));
+            assert_eq!(global_mapping[&format!("{name}_array")], global);
+            let new_global = module.get_global(&format!("res_{name}")).unwrap();
             assert_eq!(expected_tag, "QIRARRAY");
-            let label =
-                get_string_label(*new_global).expect("updated global should remain a string");
+            let label = get_string_label(new_global).expect("array output should have a tag");
             assert!(label.contains(expected_tag));
             assert!(label.ends_with(name));
 
@@ -2426,14 +2420,9 @@ merge:
         )
         .unwrap();
 
-        // Check that output global mapping was updated
-        let new_global = &global_mapping["tuple_out"];
-        let new_name = new_global
-            .get_name()
-            .to_str()
-            .expect("updated global name should be utf8");
-        assert!(new_name.starts_with("res_"));
-        let label = get_string_label(*new_global).expect("updated global should remain a string");
+        assert_eq!(global_mapping["tuple_out"], global);
+        let new_global = module.get_global("res_tuple").unwrap();
+        let label = get_string_label(new_global).expect("tuple output should have a tag");
         assert!(label.contains("QIRTUPLE"));
         assert!(label.ends_with("tuple"));
     }
