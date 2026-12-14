@@ -813,37 +813,53 @@ fn static_result_storage_preserves_leading_entry_phi() {
 }
 
 #[test]
-fn result_free_block_reordering_keeps_the_ssa_fast_path_above_stack_budget() {
+fn reordered_straight_line_blocks_keep_the_ssa_fast_path_above_stack_budget() {
     let count = super::STACK_RESULT_SLOTS + 1;
-    let mut body = String::from("entry:\n");
-    for id in 0..count {
-        writeln!(
-            body,
-            "  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 {id} to ptr))\n  %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))"
-        )
-        .unwrap();
-    }
-    body.push_str("  br label %middle\nexit:\n  ret i64 0\nmiddle:\n  br label %exit");
-    let ll = qir(&body, "", false, false).replace(
-        "\"required_num_results\"=\"2\"",
-        &format!("\"required_num_results\"=\"{count}\""),
-    );
-    let bc = qir_ll_to_bc(&ll).unwrap();
-    validate_qir(&bc, None).unwrap();
-    let output = qir_to_qis(&bc, 0, "native", None).unwrap();
-    let ctx = Context::create();
-    let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "result_free_blocks");
-    let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
-    module.verify().unwrap();
-    assert!(module.get_function("heap_alloc").is_none());
-    assert!(module.get_function("heap_free").is_none());
-    assert!(module.get_function("qir_qis.result_set_pending").is_none());
-    for level in [0, 2] {
-        let rt = execute(&ll, level, None, 0);
-        assert_eq!(
-            (rt.reads, rt.decrements, rt.allocated),
-            (count as usize, count as usize, 0)
+    for split_reads_into_exit in [false, true] {
+        let mut measure = String::new();
+        let mut exit = String::new();
+        for id in 0..count {
+            let qubit = (id + 1) % 2;
+            writeln!(
+                measure,
+                "  call void @__quantum__qis__mz__body(ptr inttoptr (i64 {qubit} to ptr), ptr inttoptr (i64 {id} to ptr))"
+            )
+            .unwrap();
+            let reads = if split_reads_into_exit {
+                &mut exit
+            } else {
+                &mut measure
+            };
+            writeln!(
+                reads,
+                "  %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))"
+            )
+            .unwrap();
+        }
+        let body = format!(
+            "entry:\n  br label %measure\nexit:\n{exit}  %out = zext i1 %r0 to i64\n  ret i64 %out\nmeasure:\n{measure}  br label %exit"
         );
+        let ll = qir(&body, "", false, false).replace(
+            "\"required_num_results\"=\"2\"",
+            &format!("\"required_num_results\"=\"{count}\""),
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        validate_qir(&bc, None).unwrap();
+        let output = qir_to_qis(&bc, 0, "native", None).unwrap();
+        let ctx = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "reordered_blocks");
+        let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+        module.verify().unwrap();
+        assert!(module.get_function("heap_alloc").is_none());
+        assert!(module.get_function("heap_free").is_none());
+        assert!(module.get_function("qir_qis.result_set_pending").is_none());
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, 1);
+            assert_eq!(
+                (rt.reads, rt.decrements, rt.allocated),
+                (count as usize, count as usize, 0)
+            );
+        }
     }
 }
 
@@ -987,6 +1003,41 @@ define void @shared() {{
             );
             assert!(module.get_function("heap_alloc").is_none());
         }
+    }
+}
+
+#[test]
+fn unreachable_native_calls_can_omit_nounwind_with_local_results() {
+    for (entry_exit, helper) in [
+        ("ret i64 0\ndead:\n  call void @foreign()\n  ret i64 0", ""),
+        (
+            "ret i64 0",
+            "define void @helper() { call void @foreign()\n  ret void }",
+        ),
+        (
+            "call void @helper()\n  ret i64 0",
+            "define void @helper() { ret void\ndead:\n  call void @foreign()\n  ret void }",
+        ),
+    ] {
+        let ll = qir(
+            &format!(
+                "entry:\n  call void @__quantum__qis__mz__body(ptr null, ptr null)\n  {entry_exit}"
+            ),
+            &format!("declare void @foreign()\n{helper}"),
+            false,
+            false,
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        let output = crate::qir_to_qis_with_passthrough_calls(&bc, 0, "native", None, &["foreign"])
+            .expect("an unreachable call cannot unwind through local result cleanup");
+        let ctx = Context::create();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "unreachable_calls");
+        let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+        assert!(
+            module
+                .get_function("qir_qis.clear_static_results")
+                .is_some()
+        );
     }
 }
 

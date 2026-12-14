@@ -3360,6 +3360,8 @@ pub fn parse_bitcode_module<'ctx>(
 
 /// Core QIR to QIS translation logic.
 ///
+/// See [`qir_to_qis_with_passthrough_calls`] for lowering and runtime requirements.
+///
 /// # Arguments
 /// - `bc_bytes` - The QIR bytes to translate.
 /// - `opt_level` - The optimization level to use (0-3). Platform defaults are
@@ -3484,7 +3486,7 @@ pub fn qir_to_qis_with_passthrough_calls(
         entry_fn,
         capability_flags,
     )?;
-    let original_calls = crate::result_runtime::snapshot_calls(&module);
+    let mut original_calls = crate::result_runtime::snapshot_calls(&module);
     crate::result_runtime::clear_result_effect_attributes(&ctx, &module, &original_calls);
 
     log::trace!("Entry function: {entry_fn_name}");
@@ -3502,6 +3504,7 @@ pub fn qir_to_qis_with_passthrough_calls(
         &module,
         entry_fn,
         capability_flags,
+        &mut original_calls,
     )?;
     let wasm_fns = get_wasm_functions(wasm_bytes)?;
     process_original_calls(
@@ -3584,6 +3587,8 @@ fn get_wasm_functions(
 }
 
 /// Validate the given QIR bitcode.
+///
+/// See [`qir_to_qis_with_passthrough_calls`] for checks specific to translation.
 ///
 /// # Arguments
 /// - `bc_bytes` - The QIR bytes to validate.

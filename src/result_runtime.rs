@@ -1,7 +1,7 @@
 //! Result storage shared by scalar and array lowering.
 //!
-//! Static IDs index a private table; dynamic IDs own heap slots. Keeping slot
-//! cleanup separate from deallocation lets both representations share futures.
+//! Entry-only static results can use SSA or invocation-local slots. Other
+//! static results index a private table, and dynamic results own heap slots.
 #![allow(
     clippy::expect_used,
     reason = "builder operations construct fixed, internally checked LLVM helper layouts"
@@ -1492,9 +1492,9 @@ pub fn remove_unreachable_scalar_result_calls(
     flags: crate::aux::CapabilityFlags,
 ) -> Result<(), String> {
     if !flags.dynamic_result_management
-        && entry.count_basic_blocks() > 1
-        && !allows_computed_static_result_ids(module, entry, false)
         && let Some(first) = entry.get_first_basic_block()
+        && first.get_next_basic_block().is_some()
+        && !allows_computed_static_result_ids(module, entry, false)
     {
         let reachable = reachable_result_predecessors(first);
         for block in entry.get_basic_blocks() {
@@ -1578,7 +1578,7 @@ pub fn validate_local_result_passthrough_calls(
                             callee.get_name().to_string_lossy()
                         ));
                     }
-                    if callee.count_basic_blocks() > 0 {
+                    if callee.get_first_basic_block().is_some() {
                         work.push(callee);
                     }
                 }
@@ -1630,7 +1630,7 @@ fn result_dominance_ranges(entry: BasicBlock<'_>) -> Option<HashMap<BasicBlock<'
                 }
                 // Walk up the two dominator chains in reverse postorder.
                 while pred != parent {
-                    if ranks.get(&pred)? > ranks.get(&parent)? {
+                    if ranks.get(&pred)?.cmp(ranks.get(&parent)?).is_gt() {
                         pred = *parents.get(&pred)?;
                     } else {
                         parent = *parents.get(&parent)?;
@@ -1754,31 +1754,33 @@ fn validate_entry_result_measurements<'ctx>(
     Ok(())
 }
 
-#[derive(PartialEq, Eq)]
-enum EntryResultLowering {
-    Ssa,
+enum EntryResultLowering<'ctx> {
+    Ssa(Option<HashMap<BasicBlock<'ctx>, usize>>),
     Slots,
     ValidateSlots,
 }
 
 /// A complete straight-line scan proves measurement availability even when
-/// pending futures or reordered result blocks require slots.
+/// pending futures require slots. SSA lowering follows this execution order.
 fn entry_result_lowering<'ctx>(
     entry: FunctionValue<'ctx>,
     blocks: &ScalarCallsByBlock<'ctx>,
-) -> EntryResultLowering {
+) -> EntryResultLowering<'ctx> {
     use inkwell::values::Operand;
 
     if blocks.is_empty() {
-        return EntryResultLowering::Ssa;
+        return EntryResultLowering::Ssa(None);
     }
     let mut pending = HashMap::new();
     let mut overwritten = false;
     let mut lexical_order = true;
     let mut seen_result_blocks = 0_usize;
-    let mut visited = HashSet::new();
+    let mut block_order = HashMap::new();
     let mut next = entry.get_first_basic_block();
-    while let Some(block) = next.filter(|block| visited.insert(*block)) {
+    while let Some(block) = next {
+        if block_order.insert(block, block_order.len()).is_some() {
+            break;
+        }
         if let Some((lexical_index, calls)) = blocks.get(&block) {
             // Original calls are lowered in block-list order. Only blocks
             // with result operations can change the order of the SSA cache.
@@ -1811,8 +1813,8 @@ fn entry_result_lowering<'ctx>(
             if seen_result_blocks != blocks.len() {
                 return EntryResultLowering::ValidateSlots;
             }
-            return if lexical_order && !overwritten && !pending.values().any(|pending| *pending) {
-                EntryResultLowering::Ssa
+            return if !overwritten && !pending.values().any(|pending| *pending) {
+                EntryResultLowering::Ssa((!lexical_order).then_some(block_order))
             } else {
                 EntryResultLowering::Slots
             };
@@ -1922,6 +1924,7 @@ pub fn initialize_static_results<'ctx>(
     module: &Module<'ctx>,
     entry: FunctionValue<'ctx>,
     flags: crate::aux::CapabilityFlags,
+    original_calls: &mut [(FunctionValue<'ctx>, InstructionValue<'ctx>)],
 ) -> Result<Option<LocalResultSlots<'ctx>>, String> {
     if flags.dynamic_result_management {
         return Ok(None);
@@ -1938,7 +1941,26 @@ pub fn initialize_static_results<'ctx>(
             }
         }
         match entry_result_lowering(entry, &blocks) {
-            EntryResultLowering::Ssa => return Ok(None),
+            EntryResultLowering::Ssa(order) => {
+                if let Some(order) = order
+                    && let Some(calls) = original_calls
+                        .chunk_by_mut(|(left, _), (right, _)| left == right)
+                        .find(|calls| {
+                            calls
+                                .first()
+                                .is_some_and(|(function, _)| *function == entry)
+                        })
+                {
+                    // Keep instruction order within each block and keep dead calls
+                    // for their usual lowering diagnostics.
+                    calls.sort_by_key(|(_, call)| {
+                        call.get_parent()
+                            .and_then(|block| order.get(&block).copied())
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+                return Ok(None);
+            }
             EntryResultLowering::Slots => {}
             EntryResultLowering::ValidateSlots => {
                 validate_entry_result_measurements(entry, &blocks)?;
