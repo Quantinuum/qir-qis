@@ -1570,6 +1570,12 @@ pub fn validate_local_result_passthrough_calls(
                 let Ok(call) = CallSiteValue::try_from(instruction) else {
                     continue;
                 };
+                // Static result cleanup precedes an entry musttail transfer.
+                if function == entry
+                    && call.get_tail_call_kind() == LLVMTailCallKind::LLVMTailCallKindMustTail
+                {
+                    continue;
+                }
                 if let Some(callee) = call.get_called_fn_value() {
                     if may_unwind.contains(&callee) && call.get_enum_attribute(loc, kind).is_none()
                     {
@@ -2082,8 +2088,7 @@ fn insert_static_result_cleanup<'ctx>(
     cleanup: FunctionValue<'ctx>,
     args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
 ) -> Result<(), String> {
-    // Scan helpers only if a musttail exit needs the answer.
-    let mut helper_result_use = None;
+    let mut result_users = None;
     for bb in entry.get_basic_blocks() {
         if let Some(ret) = bb
             .get_terminator()
@@ -2100,21 +2105,61 @@ fn insert_static_result_cleanup<'ctx>(
                     };
                 let call = CallSiteValue::try_from(instruction).ok()?;
                 (call.get_tail_call_kind() == LLVMTailCallKind::LLVMTailCallKindMustTail)
-                    .then_some(instruction)
+                    .then_some((instruction, call))
             });
-            if musttail.is_some()
-                && *helper_result_use.get_or_insert_with(|| helpers_use_results(module, entry))
-            {
-                return Err(
-                    "Entry-point musttail calls are unsupported when helpers use static results"
-                        .into(),
-                );
-            }
-            b.position_before(&musttail.unwrap_or(ret));
+            let exit = if let Some((instruction, call)) = musttail {
+                let callee =
+                    direct_callee(call).ok_or("Function call target must be a direct function")?;
+                if result_users
+                    .get_or_insert_with(|| functions_reaching_result_calls(module))
+                    .contains(&callee)
+                {
+                    return Err(
+                        "Entry-point musttail calls are unsupported when the callee can use static results"
+                            .into(),
+                    );
+                }
+                instruction
+            } else {
+                ret
+            };
+            b.position_before(&exit);
             b.build_call(cleanup, args, "").map_err(|e| e.to_string())?;
         }
     }
     Ok(())
+}
+
+fn functions_reaching_result_calls<'ctx>(module: &Module<'ctx>) -> HashSet<FunctionValue<'ctx>> {
+    let mut callers = HashMap::<_, Vec<_>>::new();
+    for caller in module.get_functions() {
+        let Some(first) = caller.get_first_basic_block() else {
+            continue;
+        };
+        for block in reachable_result_predecessors(first).into_keys() {
+            for instruction in block.get_instructions() {
+                if let Ok(call) = CallSiteValue::try_from(instruction)
+                    && let Some(callee) = direct_callee(call)
+                {
+                    callers.entry(callee).or_default().push(caller);
+                }
+            }
+        }
+    }
+    // Walk back through reachable calls once, even when the entry has many tail exits.
+    let mut work: Vec<_> = ResultOp::ALL
+        .into_iter()
+        .filter_map(|(name, _)| module.get_function(name))
+        .collect();
+    let mut users = HashSet::new();
+    while let Some(callee) = work.pop() {
+        if users.insert(callee)
+            && let Some(callers) = callers.get(&callee)
+        {
+            work.extend(callers.iter().copied());
+        }
+    }
+    users
 }
 
 pub fn result_slot_pointer<'ctx>(

@@ -1286,6 +1286,8 @@ mod aux {
         capability_errors
     }
 
+    type CachedResult<'ctx> = Option<(BasicValueEnum<'ctx>, Option<BasicValueEnum<'ctx>>)>;
+
     // SAFETY: `ProcessCallArgs` is created and consumed synchronously within a single
     // `process_call_instruction` invocation. The raw pointers below point at
     // stack-owned state from `process_original_calls` that outlives the handler
@@ -1303,7 +1305,7 @@ mod aux {
         capability_flags: CapabilityFlags,
         global_mapping: *mut HashMap<String, inkwell::values::GlobalValue<'ctx>>,
         local_result_slot: Option<PointerValue<'ctx>>,
-        result_ssa: *mut Vec<Option<(BasicValueEnum<'ctx>, Option<BasicValueEnum<'ctx>>)>>,
+        result_ssa: Option<*mut Vec<CachedResult<'ctx>>>,
     }
 
     /// Lower only the captured original calls; generated runtime calls are never revisited.
@@ -1327,13 +1329,13 @@ mod aux {
         if global_mapping.is_empty() {
             log::warn!("No globals found in QIR module");
         }
-        let mut result_ssa = if capability_flags.dynamic_result_management
-            || local_results.is_some()
-            || module.get_global(STATIC_RESULTS).is_some()
-        {
-            Vec::new()
-        } else {
-            get_result_vars(entry_fn)?
+        let mut result_ssa = match (
+            capability_flags.dynamic_result_management,
+            local_results,
+            module.get_global(STATIC_RESULTS),
+        ) {
+            (false, None, None) => Some(get_result_vars(entry_fn)?),
+            _ => None,
         };
         let required_num_qubits = if capability_flags.dynamic_qubit_management {
             0
@@ -1394,7 +1396,7 @@ mod aux {
                     capability_flags,
                     global_mapping: &raw mut global_mapping,
                     local_result_slot,
-                    result_ssa: &raw mut result_ssa,
+                    result_ssa: result_ssa.as_mut().map(std::ptr::from_mut),
                 };
                 process_call_instruction(args)?;
             }
@@ -1944,14 +1946,15 @@ mod aux {
         result_ptr: PointerValue<'ctx>,
         capability_flags: CapabilityFlags,
         local_result_slot: Option<PointerValue<'ctx>>,
-        result_ssa: &mut [Option<(BasicValueEnum<'ctx>, Option<BasicValueEnum<'ctx>>)>],
+        result_ssa: Option<&mut [CachedResult<'ctx>]>,
     ) -> Result<BasicValueEnum<'ctx>, String> {
-        let read_func = if local_result_slot.is_some() {
-            Some(ensure_dynamic_result_read(ctx, module))
-        } else {
-            result_read_function(ctx, module, capability_flags.dynamic_result_management)
-        };
-        if let Some(read_func) = read_func {
+        let Some(result_ssa) = result_ssa else {
+            let read_func = if local_result_slot.is_some() {
+                ensure_dynamic_result_read(ctx, module)
+            } else {
+                result_read_function(ctx, module, capability_flags.dynamic_result_management)
+                    .ok_or("Missing result slot reader")?
+            };
             return call_basic_value(
                 builder,
                 read_func,
@@ -1960,11 +1963,10 @@ mod aux {
                 "Failed to build call for dynamic result read",
                 "Failed to get basic value from dynamic result read call",
             );
-        }
+        };
 
-        let result_idx = get_result_index(result_ptr)?;
-        let result_idx_usize = usize::try_from(result_idx)
-            .map_err(|e| format!("Failed to convert result index to usize: {e}"))?;
+        let result_idx_usize =
+            checked_result_index(get_result_index(result_ptr)?, result_ssa.len())?;
         let meas_handle = result_ssa[result_idx_usize]
             .ok_or_else(|| "Expected measurement handle".to_string())?;
         result_ssa[result_idx_usize]
@@ -2596,7 +2598,7 @@ mod aux {
         Ok(())
     }
 
-    fn handle_mz_call<'ctx>(args: &ProcessCallArgs<'ctx>) -> Result<(), String> {
+    fn handle_mz_call(args: &ProcessCallArgs<'_>) -> Result<(), String> {
         let ProcessCallArgs {
             ctx,
             instr,
@@ -2653,10 +2655,11 @@ mod aux {
         };
 
         // Store measurement result
-        if local_result_slot.is_some()
-            || capability_flags.dynamic_result_management
-            || module.get_global(STATIC_RESULTS).is_some()
-        {
+        if let Some(result_ssa) = result_ssa {
+            let result_ssa = unsafe { &mut *result_ssa };
+            let result_idx = checked_result_index(get_result_index(result_ptr)?, result_ssa.len())?;
+            result_ssa[result_idx] = Some((meas, None));
+        } else {
             let result_ptr = match local_result_slot {
                 Some(slot) => slot,
                 None => result_slot_pointer(ctx, module, &builder, result_ptr)?,
@@ -2665,14 +2668,6 @@ mod aux {
             let _ = builder
                 .build_call(set_result_fn, &[result_ptr.into(), meas.into()], "")
                 .map_err(|e| format!("Failed to update dynamic result state: {e}"))?;
-        } else {
-            let result_ssa = unsafe {
-                &mut *result_ssa
-                    .cast::<Vec<Option<(BasicValueEnum<'ctx>, Option<BasicValueEnum<'ctx>>)>>>()
-            };
-            let result_idx = get_result_index(result_ptr)?;
-            let result_idx_usize = checked_result_index(result_idx, result_ssa.len())?;
-            result_ssa[result_idx_usize] = Some((meas, None));
         }
 
         if fn_name == "__quantum__qis__mresetz__body" {
@@ -2960,10 +2955,7 @@ mod aux {
         let global_mapping = unsafe {
             &mut *global_mapping.cast::<HashMap<String, inkwell::values::GlobalValue<'ctx>>>()
         };
-        let result_ssa = unsafe {
-            &mut *result_ssa
-                .cast::<Vec<Option<(BasicValueEnum<'ctx>, Option<BasicValueEnum<'ctx>>)>>>()
-        };
+        let result_ssa = result_ssa.map(|cache| unsafe { (&mut *cache).as_mut_slice() });
         let call_args: Vec<BasicValueEnum> = extract_operands(instr)?;
         let result_ptr = call_args[0].into_pointer_value();
 
@@ -3393,9 +3385,9 @@ pub fn qir_to_qis(
 /// Entry-only scalar static results use invocation-local slots when the
 /// compiler cannot use its straight-line SSA path. Examples include branches,
 /// overwriting an unread measurement, and returning with an unread measurement.
-/// When those slots are needed, explicitly allow-listed native calls reachable
-/// from the entry require `nounwind` on the call or callee. Calls tagged
-/// `wasm` or `cudaq-fnid` are handled by downstream adapters and may omit it.
+/// Explicitly allow-listed native calls reachable before slot cleanup require
+/// `nounwind` on the call or callee. Downstream adapters handle `wasm` and
+/// `cudaq-fnid` calls, which may omit it.
 /// The downstream ABI requires normal return when the host continues execution
 /// and excludes unwinding across the entry and nonlocal exits such as `longjmp`.
 /// More than 256 invocation-local slots require the downstream
@@ -3412,9 +3404,11 @@ pub fn qir_to_qis(
 /// - `passthrough_calls` - External call names to preserve for downstream processing.
 ///
 /// # Errors
-/// Returns an error string when translation fails, including when an
-/// allow-listed native call lacks the required `nounwind` annotation or
-/// the input uses unsupported `invoke` or `callbr` instructions.
+/// Returns an error string when translation fails. Entry-only scalar static
+/// reads and output fail with `Expected measurement handle` if a control-flow
+/// path reaches them before measurement. An entry `musttail` requiring cleanup
+/// fails if the callee can reach a static result operation. Missing required
+/// `nounwind` annotations and `invoke` or `callbr` instructions also fail.
 #[allow(
     clippy::too_many_lines,
     reason = "ordered translation pipeline keeps validation, storage initialization, lowering, and cleanup together"

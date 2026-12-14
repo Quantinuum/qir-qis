@@ -1280,6 +1280,65 @@ entry:
 }
 
 #[test]
+fn native_calls_after_entry_musttail_cleanup_can_omit_nounwind() {
+    let ll = unread_static_measurements(1, true).replace(
+        "define i64 @helper() { ret i64 0 }",
+        r"declare void @foreign()
+define i64 @helper() {
+  call void @foreign()
+  ret i64 0
+}
+define i64 @relay() {
+  %nested = musttail call i64 @helper()
+  ret i64 %nested
+}",
+    );
+    for earlier_call in ["", "  %unused = call i64 @relay()\n"] {
+        let ll = ll.replace(
+            "  %value = musttail",
+            &format!("{earlier_call}  %value = musttail"),
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        validate_qir(&bc, None).unwrap();
+        for level in [0, 2] {
+            let result = crate::qir_to_qis_with_passthrough_calls(
+                &bc,
+                level,
+                test_target(level),
+                None,
+                &["foreign"],
+            );
+            if !earlier_call.is_empty() {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "Pass-through function `foreign` must be nounwind with local static results"
+                );
+                continue;
+            }
+            let output = result.expect("the entry releases its results before the tail call");
+            if level == 0 {
+                let ctx = Context::create();
+                let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "tail_cleanup");
+                let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+                let entry = module.get_function("___user_qir_entry").unwrap();
+                let mut calls: Vec<_> = entry
+                    .get_first_basic_block()
+                    .unwrap()
+                    .get_instructions()
+                    .filter_map(|instr| inkwell::values::CallSiteValue::try_from(instr).ok())
+                    .filter_map(inkwell::values::CallSiteValue::get_called_fn_value)
+                    .collect();
+                assert_eq!(calls.pop().unwrap().get_name().to_bytes(), b"helper");
+                assert_eq!(
+                    calls.pop().unwrap().get_name().to_bytes(),
+                    b"qir_qis.clear_static_results"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn entry_musttail_with_result_using_helpers_fails_explicitly() {
     let ll = qir(
         "entry:\n %value = musttail call i64 @helper()\n ret i64 %value",
@@ -1301,7 +1360,42 @@ entry:
     for level in [0, 2] {
         assert_eq!(
             qir_to_qis(&bc, level, "native", None).unwrap_err(),
-            "Entry-point musttail calls are unsupported when helpers use static results"
+            "Entry-point musttail calls are unsupported when the callee can use static results"
+        );
+    }
+}
+
+#[test]
+fn entry_musttail_checks_result_use_from_its_callee() {
+    let ll = unread_static_measurements(2, true)
+        .replace(
+            "  call void @__quantum__rt__qubit_release(ptr %q)",
+            "  %before_exit = call i64 @read()\n  call void @__quantum__rt__qubit_release(ptr %q)",
+        )
+        .replace(
+            "define i64 @helper() { ret i64 0 }",
+            r"define i64 @helper() {
+entry:
+  ret i64 7
+dead:
+  %unreachable = call i64 @read()
+  ret i64 %unreachable
+}
+define i64 @read() {
+  %result = call i1 @__quantum__rt__read_result(ptr null)
+  %code = zext i1 %result to i64
+  ret i64 %code
+}",
+        );
+    let reads_after_cleanup = ll.replace("  ret i64 7", "  br label %dead");
+    let bc = qir_ll_to_bc(&reads_after_cleanup).unwrap();
+    validate_qir(&bc, None).unwrap();
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 7);
+        assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 2, 0));
+        assert_eq!(
+            qir_to_qis(&bc, level, test_target(level), None).unwrap_err(),
+            "Entry-point musttail calls are unsupported when the callee can use static results"
         );
     }
 }
