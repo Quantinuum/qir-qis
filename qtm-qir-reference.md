@@ -187,11 +187,23 @@ declare void @__quantum__rt__double_record_output(double, i8*)
 
 ### Static Results
 
-Loaded or selected static result IDs require `arrays=true` or result operations in helpers.
+Encode a static result ID as `null` for zero or `inttoptr (i64 N to ptr)` for an ID in `[0, required_num_results)`. The compiler accepts narrower integer casts for compatibility and rejects direct casts wider than 64 bits. With `arrays=true`, pass the value loaded from an array element or extracted from an aggregate. Passing the address returned by `alloca` or `getelementptr` directly is an error.
 
-Each scalar static result used exclusively in the entry point must be measured on every path leading to a read or output.
+```llvm
+%results = alloca [2 x ptr]
+%element = getelementptr [2 x ptr], ptr %results, i64 0, i64 1
+store ptr inttoptr (i64 1 to ptr), ptr %element
+%id = load ptr, ptr %element
+call void @__quantum__qis__mz__body(ptr null, ptr %id)
+%bit = call i1 @__quantum__rt__read_result(ptr %id)
+```
 
-With `arrays=true`, entry-only scalar operations may use loaded or selected static IDs. A computed ID can alias any literal ID, so these entries reserve one slot per declared result per invocation. Each access checks the ID against `required_num_results` before indexing. Reads and scalar outputs check for a prior measurement at runtime. Literal-only entries retain compile-time measurement checks and use SSA or compact slots even with `arrays=true`. Result-array output or result operations in helpers use the shared table.
+For entry-only scalar operations, measure each result on every path to a read or output.
+
+- **Literal IDs only.** The compiler checks measurement availability during translation and uses SSA or compact invocation-local slots, even with `arrays=true`.
+- **Computed IDs.** With `arrays=true`, IDs may also flow through `select` and `phi`. A computed ID can alias any literal ID, so each invocation reserves `required_num_results` slots. The runtime checks bounds before indexing and checks for a measurement before each read or scalar output, including those using literal IDs.
+
+Result-array output or result operations in helpers select a shared table. Helpers can receive static IDs as parameters without enabling arrays.
 
 ### Dynamic Allocation and Arrays
 
@@ -223,7 +235,7 @@ Result-array output supports static and dynamically allocated results. Dynamic r
 Support boundary:
 
 - Only fixed-size classical array buffers are supported; pointer-returning helpers remain unsupported.
-- Dynamic results require downstream `heap_alloc(i64) -> ptr` (null on allocation failure) and `heap_free(ptr) -> void`. Input QIR cannot declare or define these reserved symbols.
+- Dynamic results and entries requiring more than 256 invocation-local result slots require downstream `heap_alloc(i64) -> ptr` (null on allocation failure) and `heap_free(ptr) -> void`. Input QIR cannot declare or define these reserved symbols.
 - Null-tag scalar output uses `result_<ID>` for constant static IDs, `result_static` for computed static IDs, or `result_dynamic` for dynamic results.
 - Result tags must resolve to private/internal constant `[N x i8]` global strings through zero-offset views. Label limits are 243 UTF-8 bytes for scalar results and 237 for result arrays.
 - `__quantum__rt__result_array_record_output` currently requires an array length that fits in `i32` for the downstream `print_bool_arr(...)` ABI.

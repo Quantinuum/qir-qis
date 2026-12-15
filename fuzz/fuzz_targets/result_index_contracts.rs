@@ -39,9 +39,26 @@ fn build_result_index_fixture(data: &[u8]) -> String {
     );
 
     let mut declarations = vec!["declare void @__quantum__qis__mz__body(%Qubit*, %Result*)"];
+    let id = match pick_u8_inclusive(data, &mut cursor, 0, 6) {
+        0 => format!("  %r = inttoptr i64 {result_index} to %Result*"),
+        1 | 2 => {
+            let index = if result_index == 7 {
+                -1
+            } else {
+                i32::from(result_index)
+            };
+            format!(
+                "  %a = alloca [2 x ptr]\n  %p = getelementptr [2 x ptr], ptr %a, i64 0, i64 1\n  store ptr inttoptr (i64 {index} to ptr), ptr %p\n  %r = load ptr, ptr %p"
+            )
+        }
+        3 => format!("  %r = select i1 true, ptr inttoptr (i64 {result_index} to ptr), ptr null"),
+        4 => "  %r = alloca [1 x ptr]".to_string(),
+        5 => "  %r = inttoptr i128 18446744073709551616 to ptr".to_string(),
+        _ => "  %r = select i1 false, ptr null, ptr undef".to_string(),
+    };
     let mut body = vec![
         "  %q0 = inttoptr i64 1 to %Qubit*".to_string(),
-        format!("  %r = inttoptr i64 {result_index} to %Result*"),
+        id,
         "  call void @__quantum__qis__mz__body(%Qubit* %q0, %Result* %r)".to_string(),
     ];
 

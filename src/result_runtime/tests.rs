@@ -3189,7 +3189,7 @@ fn run_result_panic_case(case: &str, level: u32) -> ! {
             false,
             None,
         ),
-        "loaded_bounds" => (
+        "loaded_bounds" | "negative_id" => (
             "entry:\n %a = alloca [1 x ptr]\n store ptr inttoptr (i64 2 to ptr), ptr %a\n %id = load ptr, ptr %a\n call void @__quantum__qis__mz__body(ptr null, ptr %id)\n ret i64 0",
             false,
             None,
@@ -3202,7 +3202,9 @@ fn run_result_panic_case(case: &str, level: u32) -> ! {
         _ => unreachable!("known child case"),
     };
     let mut ll = qir(body, "", dynamic, true);
-    if case == "empty_bounds" {
+    if case == "negative_id" {
+        ll = ll.replace("i64 2 to ptr", "i64 -1 to ptr");
+    } else if case == "empty_bounds" {
         ll = ll.replace(
             "\"required_num_results\"=\"2\"",
             "\"required_num_results\"=\"0\"",
@@ -3213,8 +3215,11 @@ fn run_result_panic_case(case: &str, level: u32) -> ! {
 }
 
 #[test]
-fn allocation_failure_without_error_pointer_terminates_after_rollback() {
+fn result_runtime_panics_report_diagnostics() {
     const ENV: &str = "QIR_QIS_RESULT_PANIC_CASE";
+    const ALLOCATION: &str = "EXIT:INT:No memory available for result allocation.";
+    const BOUNDS: &str = "EXIT:INT:Static result index out of bounds.";
+    const MISSING: &str = "EXIT:INT:Expected measurement handle";
     if let Ok(case) = std::env::var(ENV) {
         let level = std::env::var("QIR_QIS_PANIC_LEVEL")
             .unwrap()
@@ -3222,22 +3227,23 @@ fn allocation_failure_without_error_pointer_terminates_after_rollback() {
             .unwrap();
         run_result_panic_case(&case, level);
     }
-    for case in [
-        "scalar",
-        "bulk",
-        "static_table",
-        "bounds",
-        "empty_bounds",
-        "loaded_bounds",
-        "loaded_unmeasured",
-        "output_unmeasured",
-        "computed_table",
+    for (case, expected_diagnostic) in [
+        ("scalar", ALLOCATION),
+        ("bulk", ALLOCATION),
+        ("static_table", ALLOCATION),
+        ("computed_table", ALLOCATION),
+        ("bounds", BOUNDS),
+        ("empty_bounds", BOUNDS),
+        ("loaded_bounds", BOUNDS),
+        ("negative_id", BOUNDS),
+        ("loaded_unmeasured", MISSING),
+        ("output_unmeasured", MISSING),
     ] {
         for level in [0, 2] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "result_runtime::tests::allocation_failure_without_error_pointer_terminates_after_rollback",
+                    "result_runtime::tests::result_runtime_panics_report_diagnostics",
                     "--nocapture",
                 ])
                 .env(ENV, case)
@@ -3252,13 +3258,6 @@ fn allocation_failure_without_error_pointer_terminates_after_rollback() {
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains("qir-qis runtime panic: 1001, live slots: 0"));
-            let expected_diagnostic = if case.ends_with("unmeasured") {
-                "EXIT:INT:Expected measurement handle"
-            } else if case.ends_with("bounds") {
-                "EXIT:INT:Static result index out of bounds."
-            } else {
-                "EXIT:INT:No memory available for result allocation."
-            };
             assert!(
                 stderr.contains(&format!("diagnostic: {expected_diagnostic}\n")),
                 "{stderr}"
@@ -3620,6 +3619,7 @@ fn reserved_aliases_cannot_hide_result_storage_or_runtime_symbols() {
     for symbol in [
         "qir_qis.static_results",
         "qir_qis.result_read",
+        "qir_qis.local_static_result_slot",
         "qir_qis.measured_static_result_slot",
         "qir_qis.missing_measurement",
         "heap_alloc",
@@ -3874,6 +3874,126 @@ exit:
 }
 
 #[test]
+fn invalid_static_result_operands_are_not_computed_ids() {
+    for (setup, operand) in [
+        ("", "@tag"),
+        ("", "undef"),
+        ("", "poison"),
+        ("%id = inttoptr i64 undef to ptr", "%id"),
+        ("%id = inttoptr i64 poison to ptr", "%id"),
+        ("%id = alloca [1 x ptr]", "%id"),
+        (
+            "%a = alloca [2 x ptr]\n %id = getelementptr [2 x ptr], ptr %a, i64 0, i64 1",
+            "%id",
+        ),
+        ("%id = inttoptr i128 18446744073709551616 to ptr", "%id"),
+        ("", "inttoptr (i128 18446744073709551616 to ptr)"),
+    ] {
+        let ll = qir(
+            &format!(
+                "entry:\n {setup}\n call void @__quantum__qis__mz__body(ptr null, ptr {operand})\n ret i64 0"
+            ),
+            "",
+            false,
+            true,
+        );
+        assert_rejected(&ll, "Invalid static result ID");
+    }
+}
+
+#[test]
+fn local_lookups_index_with_the_same_frozen_id_they_check() {
+    use inkwell::values::{InstructionOpcode, Operand};
+    let ctx = Context::create();
+    let module = ctx.create_module("checked_ids");
+    let ty = super::get_dynamic_result_slot_type(&ctx).array_type(2);
+    for access in [super::ScalarAccess::Measure, super::ScalarAccess::Read] {
+        let lookup = super::ensure_static_result_lookup(
+            &ctx,
+            &module,
+            ty,
+            super::StaticLookup::Local(access),
+        )
+        .unwrap();
+        let find = |opcode| {
+            lookup
+                .get_basic_blocks()
+                .into_iter()
+                .flat_map(inkwell::basic_block::BasicBlock::get_instructions)
+                .find(|inst| inst.get_opcode() == opcode)
+                .unwrap()
+        };
+        assert_eq!(
+            find(InstructionOpcode::ICmp).get_icmp_predicate(),
+            Some(inkwell::IntPredicate::ULT)
+        );
+        let frozen = find(InstructionOpcode::Freeze);
+        for (opcode, operand) in [
+            (InstructionOpcode::ICmp, 0),
+            (InstructionOpcode::GetElementPtr, 2),
+        ] {
+            let id = find(opcode)
+                .get_operand(operand)
+                .and_then(Operand::value)
+                .unwrap();
+            assert_eq!(
+                inkwell::values::BasicValue::as_instruction_value(&id),
+                Some(frozen)
+            );
+        }
+    }
+    module.verify().unwrap();
+}
+
+#[test]
+fn extracted_array_element_is_a_static_result_id() {
+    let ll = qir(
+        r"entry:
+  %array = insertvalue [2 x ptr] poison, ptr inttoptr (i64 1 to ptr), 1
+  %id = extractvalue [2 x ptr] %array, 1
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr %id)
+  %value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  %exit = zext i1 %value to i64
+  ret i64 %exit",
+        "",
+        false,
+        true,
+    );
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 1);
+        assert_eq!((rt.reads, rt.decrements), (1, 1));
+    }
+}
+
+#[test]
+fn computed_integer_ids_preserve_supported_widths() {
+    for width in [32, 64, 65, 128] {
+        let ll = qir(
+            &format!(
+                r"entry:
+  %index = select i1 true, i{width} 1, i{width} 0
+  %id = inttoptr i{width} %index to ptr
+  call void @__quantum__qis__mz__body(ptr null, ptr %id)
+  %value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  %exit = zext i1 %value to i64
+  ret i64 %exit"
+            ),
+            "",
+            false,
+            true,
+        );
+        if width > 64 {
+            assert_rejected(&ll, "Invalid static result ID");
+        } else {
+            for level in [0, 2] {
+                let rt = execute(&ll, level, None, 0);
+                assert_eq!((rt.reads, rt.decrements), (1, 1));
+            }
+        }
+    }
+}
+
+#[test]
 fn entry_array_loaded_result_zero() {
     let ll = qir(
         r"entry:
@@ -3915,9 +4035,10 @@ fn entry_array_loaded_static_results_share_literal_slots() {
         let ll = qir(
             &format!(
                 r"entry:
-  %a = alloca [1 x ptr]
-  store ptr inttoptr (i64 {last} to ptr), ptr %a
-  %id = load ptr, ptr %a
+  %a = alloca [2 x ptr]
+  %second = getelementptr [2 x ptr], ptr %a, i64 0, i64 1
+  store ptr inttoptr (i64 {last} to ptr), ptr %second
+  %id = load ptr, ptr %second
   call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr %id)
   %first = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {last} to ptr))
   call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 {last} to ptr))
