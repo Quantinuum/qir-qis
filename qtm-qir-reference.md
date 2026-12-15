@@ -187,23 +187,11 @@ declare void @__quantum__rt__double_record_output(double, i8*)
 
 ### Static Results
 
-Encode a static result ID as `null` for zero or `inttoptr (i64 N to ptr)` for an ID in `[0, required_num_results)`. The compiler accepts narrower integer casts for compatibility and rejects direct casts wider than 64 bits. With `arrays=true`, pass the value loaded from an array element or extracted from an aggregate. Passing the address returned by `alloca` or `getelementptr` directly is an error.
+Static result IDs must be in `[0, required_num_results)`. Encode them as `inttoptr (i64 N to ptr)` or use `null` for zero.
 
-```llvm
-%results = alloca [2 x ptr]
-%element = getelementptr [2 x ptr], ptr %results, i64 0, i64 1
-store ptr inttoptr (i64 1 to ptr), ptr %element
-%id = load ptr, ptr %element
-call void @__quantum__qis__mz__body(ptr null, ptr %id)
-%bit = call i1 @__quantum__rt__read_result(ptr %id)
-```
+With `arrays=true`, static result IDs may be loaded from arrays, extracted from aggregates, or selected using `select` or `phi`. Pass the result ID itself, not the address of the array element. Helpers may receive static result IDs without enabling arrays.
 
-For entry-only scalar operations, measure each result on every path to a read or output.
-
-- **Literal IDs only.** The compiler checks measurement availability during translation and uses SSA or compact invocation-local slots, even with `arrays=true`.
-- **Computed IDs.** With `arrays=true`, IDs may also flow through `select` and `phi`. A computed ID can alias any literal ID, so each invocation reserves `required_num_results` slots. The runtime checks bounds before indexing and checks for a measurement before each read or scalar output, including those using literal IDs.
-
-Result-array output or result operations in helpers select a shared table. Helpers can receive static IDs as parameters without enabling arrays. The shared table currently returns `false` for unmeasured results. For consistent behavior across storage modes, measure each result before reading or recording it.
+Measure each result on every control-flow path leading to a read or output.
 
 ### Dynamic Allocation and Arrays
 
