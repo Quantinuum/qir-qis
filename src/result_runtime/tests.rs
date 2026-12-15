@@ -2341,6 +2341,63 @@ exit:
 }
 
 #[test]
+fn loop_defined_guard_controls_measurement_and_read_on_the_second_iteration() {
+    let ll = qir(
+        r"entry:
+  br label %loop
+loop:
+  %second = phi i1 [false, %entry], [true, %latch]
+  br i1 %second, label %check, label %join
+check:
+  br i1 %second, label %measure, label %join
+measure:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  br label %join
+join:
+  br i1 %second, label %read, label %latch
+latch:
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))
+  br label %loop
+read:
+  %value = call i1 @__quantum__rt__read_result(ptr null)
+  %code = zext i1 %value to i64
+  ret i64 %code",
+        "",
+        false,
+        false,
+    );
+    // Only the second iteration visits check. Reversing its edges leaves
+    // result 0 unmeasured on both iterations. The latch measures result 1.
+    let bypass = ll.replace("label %measure, label %join", "label %join, label %measure");
+    assert_measurement_proof_fails(&bypass);
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 1);
+        assert_eq!((rt.reads, rt.decrements), (1, 2));
+    }
+}
+
+#[test]
+fn loop_defined_guard_expires_before_the_outer_measurement_proof() {
+    // Keeping %ready before its definition merges the two %b outcomes.
+    // The resulting retry would exhaust its budget in the diamonds.
+    let ll = guarded_result_pair(&[1], independent_diamonds(16, true)).replace(
+        "br i1 %c, label %read1, label %second",
+        "br label %loop
+loop:
+  %ready = phi i1 [false, %inner], [true, %retry]
+  br i1 %ready, label %take, label %retry
+retry:
+  br label %loop
+take:
+  br i1 %ready, label %read1, label %second",
+    );
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (5, 6));
+    }
+}
+
+#[test]
 fn entry_results_require_a_measurement_on_every_path_to_a_join() {
     for operation in [
         "%value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))",
