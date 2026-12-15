@@ -1408,7 +1408,7 @@ fn allows_computed_static_result_ids(
     helpers_use_results(module, entry)
 }
 
-fn helpers_use_results(module: &Module<'_>, entry: FunctionValue<'_>) -> bool {
+pub fn helpers_use_results(module: &Module<'_>, entry: FunctionValue<'_>) -> bool {
     module
         .get_functions()
         .filter(|function| {
@@ -1540,14 +1540,51 @@ pub fn remove_unreachable_scalar_result_calls(
     Ok(removed)
 }
 
-pub fn validate_local_result_passthrough_calls(
+// After lowering, handle_qtm_call also preserves unknown triple-underscore
+// declarations. Only the converter's runtime ABI has implicit guarantees.
+fn is_native_passthrough(name: &str, passthrough_calls: &BTreeSet<String>) -> bool {
+    if !name.starts_with("___") {
+        return passthrough_calls.contains(name);
+    }
+    !matches!(
+        name,
+        "___get_wasm_context"
+            | "___barrier"
+            | "___qalloc"
+            | "___qfree"
+            | "___reset"
+            | "___rxy"
+            | "___rz"
+            | "___rzz"
+            | "___lazy_measure"
+            | "___lazy_measure_leaked"
+            | "___read_future_bool"
+            | "___read_future_uint"
+            | "___dec_future_refcount"
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum NativeResultContract {
+    BeforeLocalCleanup,
+    AfterSharedCleanup,
+}
+
+pub fn validate_result_passthrough_calls(
     module: &Module<'_>,
     entry: FunctionValue<'_>,
     passthrough_calls: &BTreeSet<String>,
+    contract: NativeResultContract,
 ) -> Result<(), String> {
     let loc = AttributeLoc::Function;
-    let kind = Attribute::get_named_enum_kind_id("nounwind");
-    let may_unwind: HashSet<_> = module
+    let (attribute, context) = match contract {
+        NativeResultContract::BeforeLocalCleanup => ("nounwind", "with local static results"),
+        NativeResultContract::AfterSharedCleanup => {
+            ("nocallback", "after shared static result cleanup")
+        }
+    };
+    let kind = Attribute::get_named_enum_kind_id(attribute);
+    let unchecked: HashSet<_> = module
         .get_functions()
         .filter(|function| {
             function.count_basic_blocks() == 0
@@ -1559,10 +1596,10 @@ pub fn validate_local_result_passthrough_calls(
                 && function
                     .get_name()
                     .to_str()
-                    .is_ok_and(|name| passthrough_calls.contains(name))
+                    .is_ok_and(|name| is_native_passthrough(name, passthrough_calls))
         })
         .collect();
-    if may_unwind.is_empty() {
+    if unchecked.is_empty() {
         return Ok(());
     }
     let mut work = vec![entry];
@@ -1584,17 +1621,20 @@ pub fn validate_local_result_passthrough_calls(
                 let Ok(call) = CallSiteValue::try_from(instruction) else {
                     continue;
                 };
-                // Static result cleanup precedes an entry musttail transfer.
-                if function == entry
-                    && call.get_tail_call_kind() == LLVMTailCallKind::LLVMTailCallKindMustTail
-                {
-                    continue;
+                // Only an entry musttail crosses the cleanup boundary. Calls
+                // inside its callee inherit that side of the boundary.
+                if function == entry {
+                    let after_cleanup =
+                        call.get_tail_call_kind() == LLVMTailCallKind::LLVMTailCallKindMustTail;
+                    if after_cleanup != matches!(contract, NativeResultContract::AfterSharedCleanup)
+                    {
+                        continue;
+                    }
                 }
                 if let Some(callee) = call.get_called_fn_value() {
-                    if may_unwind.contains(&callee) && call.get_enum_attribute(loc, kind).is_none()
-                    {
+                    if unchecked.contains(&callee) && call.get_enum_attribute(loc, kind).is_none() {
                         return Err(format!(
-                            "Pass-through function `{}` must be nounwind with local static results",
+                            "Pass-through function `{}` must be {attribute} {context}",
                             callee.get_name().to_string_lossy()
                         ));
                     }

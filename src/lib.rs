@@ -3379,9 +3379,11 @@ pub fn qir_to_qis(
 /// Entry-only scalar static results use invocation-local slots when the
 /// compiler cannot use its straight-line SSA path. Examples include branches,
 /// overwriting an unread measurement, and returning with an unread measurement.
-/// Explicitly allow-listed native calls reachable before slot cleanup require
-/// `nounwind` on the call or callee. Downstream adapters handle `wasm` and
-/// `cudaq-fnid` calls, which may omit it.
+/// Preserved native calls (including unknown `___*` calls) require `nounwind`
+/// before local slot cleanup. If helpers use shared static results, native
+/// calls reached through an entry `musttail` require `nocallback` because the
+/// shared table has already been cleared. Either attribute can be supplied on
+/// the call or callee. Runtime and `wasm` / `cudaq-fnid` adapters are exempt.
 /// The downstream ABI requires normal return when the host continues execution
 /// and excludes unwinding across the entry and nonlocal exits such as `longjmp`.
 /// More than 256 invocation-local slots require the downstream
@@ -3402,7 +3404,7 @@ pub fn qir_to_qis(
 /// reads and output fail with `Expected measurement handle` if a control-flow
 /// path reaches them before measurement. An entry `musttail` requiring cleanup
 /// fails if the callee can reach a static result operation. Missing required
-/// `nounwind` annotations and `invoke` or `callbr` instructions also fail.
+/// `nounwind` or `nocallback` annotations and `invoke` or `callbr` instructions also fail.
 #[allow(
     clippy::too_many_lines,
     reason = "ordered translation pipeline keeps validation, storage initialization, lowering, and cleanup together"
@@ -3422,6 +3424,7 @@ pub fn qir_to_qis_with_passthrough_calls(
         },
         decompose::add_decompositions,
         opt::optimize,
+        result_runtime::NativeResultContract,
         utils::add_generator_metadata,
     };
     use inkwell::{attributes::AttributeLoc, context::Context};
@@ -3497,6 +3500,18 @@ pub fn qir_to_qis_with_passthrough_calls(
         capability_flags,
         &mut original_calls,
     )?;
+    // Detect callback targets before lowering replaces the helpers' QIR calls.
+    let contract = if local_results.is_some() {
+        Some(NativeResultContract::BeforeLocalCleanup)
+    } else if module
+        .get_global(crate::result_runtime::STATIC_RESULTS)
+        .is_some()
+        && crate::result_runtime::helpers_use_results(&module, entry_fn)
+    {
+        Some(NativeResultContract::AfterSharedCleanup)
+    } else {
+        None
+    };
     let wasm_fns = get_wasm_functions(wasm_bytes)?;
     process_original_calls(
         &ctx,
@@ -3508,11 +3523,12 @@ pub fn qir_to_qis_with_passthrough_calls(
         local_results.as_ref(),
         &original_calls,
     )?;
-    if local_results.is_some() {
-        crate::result_runtime::validate_local_result_passthrough_calls(
+    if let Some(contract) = contract {
+        crate::result_runtime::validate_result_passthrough_calls(
             &module,
             entry_fn,
             &passthrough_calls,
+            contract,
         )?;
     }
 

@@ -977,6 +977,34 @@ fn unreachable_measurements_do_not_hide_unsupported_calls() {
 }
 
 #[test]
+fn implicit_native_calls_require_nounwind_before_local_cleanup() {
+    for count in [1, super::STACK_RESULT_SLOTS + 1] {
+        let base = unread_static_measurements(count, false);
+        for (call, declaration) in [("", ""), (" nounwind", ""), ("", " nounwind")] {
+            let mut ll = base.replace(
+                "ret i64 0",
+                &format!("call void @___foreign(){call}\n  ret i64 0"),
+            );
+            writeln!(ll, "declare void @___foreign(){declaration}").unwrap();
+            let bc = qir_ll_to_bc(&ll).unwrap();
+            for level in [0, 2] {
+                let result = qir_to_qis(&bc, level, test_target(level), None);
+                if call.is_empty() && declaration.is_empty() {
+                    assert_eq!(
+                        result.err().as_deref(),
+                        Some(
+                            "Pass-through function `___foreign` must be nounwind with local static results"
+                        )
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn heap_backed_result_entries_require_nounwind_for_forwarded_calls() {
     let count = super::STACK_RESULT_SLOTS + 1;
     let base = unread_static_measurements(count, false);
@@ -1392,6 +1420,63 @@ define i64 @relay() {
                     calls.pop().unwrap().get_name().to_bytes(),
                     b"qir_qis.clear_static_results"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn entry_musttail_cannot_expose_cleared_results_to_a_native_callback() {
+    let base = unread_static_measurements(1, true)
+        .replace(
+            "  %value = musttail",
+            "  call void @register(ptr @read)\n  %value = musttail",
+        )
+        .replace(
+            "define i64 @helper() { ret i64 0 }",
+            r"declare void @register(ptr)
+declare i64 @foreign() nounwind
+define i64 @helper() {
+  %v = call i64 @foreign()
+  ret i64 %v
+}
+define i1 @read() {
+  %v = call i1 @__quantum__rt__read_result(ptr null)
+  ret i1 %v
+}",
+        );
+    for target in ["helper", "foreign"] {
+        let ll = base.replace(
+            "musttail call i64 @helper()",
+            &format!("musttail call i64 @{target}()"),
+        );
+        for (ir, accepted) in [
+            (ll.clone(), false),
+            (ll.replace("nounwind", "nounwind nocallback"), true),
+            (
+                ll.replace("call i64 @foreign()", "call i64 @foreign() nocallback"),
+                true,
+            ),
+        ] {
+            let bc = qir_ll_to_bc(&ir).unwrap();
+            for level in [0, 2] {
+                let result = crate::qir_to_qis_with_passthrough_calls(
+                    &bc,
+                    level,
+                    test_target(level),
+                    None,
+                    &["register", "foreign"],
+                );
+                if accepted {
+                    result.unwrap();
+                } else {
+                    assert_eq!(
+                        result.err().as_deref(),
+                        Some(
+                            "Pass-through function `foreign` must be nocallback after shared static result cleanup"
+                        )
+                    );
+                }
             }
         }
     }
