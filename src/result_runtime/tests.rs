@@ -1426,6 +1426,28 @@ define i64 @relay() {
 }
 
 #[test]
+fn entry_musttail_allows_callbacks_without_result_helpers() {
+    let ll = unread_static_measurements(1, true)
+        .replace(
+            "define i64 @helper() { ret i64 0 }",
+            "declare i64 @helper()",
+        )
+        .replace("\"arrays\", i1 false", "\"arrays\", i1 true")
+        .replace(
+            "  %value = musttail",
+            r"  %a = alloca [1 x ptr]
+  store ptr null, ptr %a
+  call void @__quantum__rt__result_array_record_output(i64 1, ptr %a, ptr @tag)
+  %value = musttail",
+        );
+    let bc = qir_ll_to_bc(&ll).unwrap();
+    for level in [0, 2] {
+        crate::qir_to_qis_with_passthrough_calls(&bc, level, test_target(level), None, &["helper"])
+            .unwrap();
+    }
+}
+
+#[test]
 fn entry_musttail_cannot_expose_cleared_results_to_a_native_callback() {
     let base = unread_static_measurements(1, true)
         .replace(
@@ -1667,7 +1689,9 @@ fn multi_measurement_results_share_a_long_control_flow_prefix() {
     for block in 0..count {
         writeln!(body, "prefix{block}:").unwrap();
         if block + 1 == count {
-            body.push_str(" br i1 true, label %left, label %right\n");
+            body.push_str(
+                " %choose = icmp eq i64 0, 0\n br i1 %choose, label %left, label %right\n",
+            );
         } else {
             writeln!(body, " br label %prefix{}", block + 1).unwrap();
         }
@@ -1751,11 +1775,12 @@ done:
 #[case(true)]
 fn consecutive_diamonds_validate_results_at_the_join_or_exit(#[case] read_at_exit: bool) {
     let count = 129;
-    let mut body = String::from("entry:\n br label %diamond0\n");
+    // Keep both arms visible to measurement validation even when reads are deferred.
+    let mut body = String::from("entry:\n %choose = icmp eq i64 0, 0\n br label %diamond0\n");
     let mut exit_reads = String::new();
     for id in 0..count {
         let br = if id == 0 || read_at_exit {
-            "true".into()
+            "%choose".into()
         } else {
             format!("%r{}", id - 1)
         };
@@ -1788,7 +1813,7 @@ fn consecutive_diamonds_validate_results_at_the_join_or_exit(#[case] read_at_exi
     if read_at_exit {
         writeln!(
             body,
-            " br i1 true, label %read_all, label %read_first\nread_all:\n{exit_reads} ret i64 0\nread_first:\n %first = call i1 @__quantum__rt__read_result(ptr null)\n ret i64 0"
+            " br i1 %choose, label %read_all, label %read_first\nread_all:\n{exit_reads} ret i64 0\nread_first:\n %first = call i1 @__quantum__rt__read_result(ptr null)\n ret i64 0"
         )
         .unwrap();
     } else {
@@ -1806,7 +1831,7 @@ fn consecutive_diamonds_validate_results_at_the_join_or_exit(#[case] read_at_exi
         // Keep both measurement sites and add one CFG path that bypasses them.
         let bypassed = ll.replacen(
             "left0:\n",
-            "left0:\n br i1 true, label %measure0, label %join0\nmeasure0:\n",
+            "left0:\n %skip = icmp eq i64 0, 0\n br i1 %skip, label %join0, label %measure0\nmeasure0:\n",
             1,
         );
         let bc = qir_ll_to_bc(&bypassed).unwrap();
@@ -1815,6 +1840,101 @@ fn consecutive_diamonds_validate_results_at_the_join_or_exit(#[case] read_at_exi
             qir_to_qis(&bc, 0, "native", None).unwrap_err(),
             "Expected measurement handle"
         );
+    }
+}
+
+#[test]
+fn constant_branch_must_take_the_measurement_edge() {
+    for (condition, targets, safe) in [
+        ("true", "label %measure, label %join", true),
+        ("false", "label %join, label %measure", true),
+        ("false", "label %measure, label %join", false),
+        ("true", "label %join, label %measure", false),
+        ("undef", "label %measure, label %join", false),
+    ] {
+        let ll = qir(
+            &format!(
+                "entry:
+  br i1 {condition}, {targets}
+measure:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  br label %join
+join:
+  %v = call i1 @__quantum__rt__read_result(ptr null)
+  %code = zext i1 %v to i64
+  ret i64 %code"
+            ),
+            "",
+            false,
+            false,
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        validate_qir(&bc, None).unwrap();
+        for level in [0, 2] {
+            if safe {
+                let rt = execute(&ll, level, None, 1);
+                assert_eq!((rt.reads, rt.decrements), (1, 1));
+            } else {
+                assert_eq!(
+                    qir_to_qis(&bc, level, test_target(level), None).unwrap_err(),
+                    "Expected measurement handle"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_read_keeps_the_outer_measurement_guard() {
+    for (outer, inner, code, reads, releases) in [(0, 1, 0, 2, 2), (1, 0, 0, 2, 3), (1, 1, 1, 3, 3)]
+    {
+        let ll = qir(
+            &format!(
+                "entry:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 {outer} to ptr), ptr null)
+  %g = call i1 @__quantum__rt__read_result(ptr null)
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 {inner} to ptr), ptr null)
+  %h = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %g, label %measure, label %join
+measure:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 1 to ptr))
+  br label %join
+join:
+  br i1 %g, label %inner, label %exit
+inner:
+  br i1 %h, label %read, label %exit
+read:
+  %v = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  br label %exit
+exit:
+  %result = phi i1 [false, %join], [false, %inner], [%v, %read]
+  %code = zext i1 %result to i64
+  ret i64 %code"
+            ),
+            "",
+            false,
+            false,
+        );
+        let unsafe_read = ll.replace("label %measure, label %join", "label %join, label %measure");
+        // Both arms can reach the same inner guard. Neither outcome of g is required.
+        let bypass = ll
+            .replace(
+                "label %inner, label %exit",
+                "label %inner, label %bypass\nbypass:\n  br i1 %h, label %inner, label %exit",
+            )
+            .replace("[false, %join]", "[false, %bypass]");
+        let reversed = bypass.replace("label %inner, label %bypass", "label %bypass, label %inner");
+        let invalid = [unsafe_read, bypass, reversed].map(|ir| qir_ll_to_bc(&ir).unwrap());
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, code);
+            assert_eq!((rt.reads, rt.decrements), (reads, releases));
+            for bc in &invalid {
+                assert_eq!(
+                    qir_to_qis(bc, level, test_target(level), None).unwrap_err(),
+                    "Expected measurement handle"
+                );
+            }
+        }
     }
 }
 
@@ -1932,7 +2052,7 @@ measure:
   br label %loop
 loop:
   call void @__quantum__rt__result_record_output(ptr inttoptr (i64 1 to ptr), ptr @tag)
-  br i1 false, label %loop, label %exit
+  br i1 %cond, label %loop, label %exit
 exit:
   ret i64 0"
             ),
@@ -1961,7 +2081,9 @@ exit:
 fn single_measurement_does_not_dominate_a_loop_with_a_second_entry() {
     let ll = qir(
         r"entry:
-  br i1 true, label %measure, label %bypass
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))
+  %guard = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  br i1 %guard, label %measure, label %bypass
 measure:
   call void @__quantum__qis__mz__body(ptr null, ptr null)
   br label %read
@@ -1979,8 +2101,8 @@ exit:
     // One successor order requires another dominator pass before the
     // second entry to the loop is reflected in its immediate dominator.
     let reversed = ll.replace(
-        "br i1 true, label %measure, label %bypass",
-        "br i1 false, label %bypass, label %measure",
+        "br i1 %guard, label %measure, label %bypass",
+        "br i1 %guard, label %bypass, label %measure",
     );
     for ll in [ll, reversed] {
         let bc = qir_ll_to_bc(&ll).unwrap();

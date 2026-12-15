@@ -1481,13 +1481,30 @@ fn result_cfg_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlo
     })
 }
 
-fn reachable_result_predecessors(
-    entry: BasicBlock<'_>,
-) -> HashMap<BasicBlock<'_>, Vec<BasicBlock<'_>>> {
+// Only measurement availability can ignore untaken edges. LLVM verification
+// and cleanup still need the structural CFG, including both arms of a branch.
+fn measurement_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
+    let taken = block
+        .get_terminator()
+        .filter(|term| term.get_opcode() == InstructionOpcode::Br)
+        .and_then(|branch| branch.get_operand(0)?.value())
+        .and_then(|value| inkwell::values::IntValue::try_from(value).ok())
+        .and_then(inkwell::values::IntValue::get_zero_extended_constant)
+        .map(|value| usize::from(value == 0));
+    // LLVM lists the true successor first.
+    result_cfg_successors(block)
+        .enumerate()
+        .filter_map(move |(index, next)| taken.is_none_or(|arm| arm == index).then_some(next))
+}
+
+fn reachable_predecessors<'ctx, I: Iterator<Item = BasicBlock<'ctx>>>(
+    entry: BasicBlock<'ctx>,
+    successors: impl Fn(BasicBlock<'ctx>) -> I,
+) -> HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>> {
     let mut predecessors = HashMap::<_, Vec<_>>::from([(entry, Vec::new())]);
     let mut work = vec![entry];
     while let Some(block) = work.pop() {
-        for successor in result_cfg_successors(block) {
+        for successor in successors(block) {
             let incoming = predecessors.entry(successor).or_insert_with(|| {
                 work.push(successor);
                 Vec::new()
@@ -1509,7 +1526,7 @@ pub fn remove_unreachable_scalar_result_calls(
         && first.get_next_basic_block().is_some()
         && !allows_computed_static_result_ids(module, entry, false)
     {
-        let reachable = reachable_result_predecessors(first);
+        let reachable = reachable_predecessors(first, result_cfg_successors);
         for block in entry.get_basic_blocks() {
             if reachable.contains_key(&block) {
                 continue;
@@ -1611,7 +1628,7 @@ pub fn validate_result_passthrough_calls(
         let Some(first) = function.get_first_basic_block() else {
             continue;
         };
-        let reachable = reachable_result_predecessors(first);
+        let reachable = reachable_predecessors(first, result_cfg_successors);
         for block in function
             .get_basic_blocks()
             .into_iter()
@@ -1660,7 +1677,7 @@ fn result_dominance_ranges(entry: BasicBlock<'_>) -> Option<HashMap<BasicBlock<'
             order.push(block);
         } else if visited.insert(block) {
             work.push((block, true));
-            for successor in result_cfg_successors(block) {
+            for successor in measurement_successors(block) {
                 predecessors.entry(successor).or_default().push(block);
                 work.push((successor, false));
             }
@@ -1798,22 +1815,38 @@ fn branch_guard<'ctx>(
     (yes != no).then_some((condition, yes == to))
 }
 
-/// Retry a failed structural check backwards from the reads. Keep one
-/// necessary branch outcome per path, without enumerating combinations.
+type Guard<'ctx> = (InstructionValue<'ctx>, bool);
+
+/// Keep separate paths for the nearest guard. For nested branches,
+/// intersect requirements on revisits instead of enumerating combinations.
 fn has_unmeasured_path<'ctx>(
     entry: BasicBlock<'ctx>,
     incoming: &HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>>,
     sites: &[BasicBlock<'ctx>],
     uses: &HashSet<BasicBlock<'ctx>>,
 ) -> bool {
-    let mut work: Vec<_> = uses.iter().map(|&block| (block, None)).collect();
-    let mut seen = HashSet::new();
-    while let Some((block, guard)) = work.pop() {
+    let mut work: Vec<_> = uses
+        .iter()
+        .map(|&block| (block, None, Vec::new()))
+        .collect();
+    let mut seen = HashMap::<_, Vec<Guard<'ctx>>>::new();
+    while let Some((block, guard, mut outer)) = work.pop() {
         if block == entry {
             return true;
         }
-        if !seen.insert((block, guard)) {
-            continue;
+        match seen.entry((block, guard)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(outer.clone());
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let common = slot.get_mut();
+                let old_len = common.len();
+                common.retain(|fact| outer.contains(fact));
+                if common.len() == old_len {
+                    continue;
+                }
+                outer.clone_from(common);
+            }
         }
         for &pred in incoming.get(&block).into_iter().flatten() {
             if sites
@@ -1823,17 +1856,30 @@ fn has_unmeasured_path<'ctx>(
                 continue;
             }
             let edge = branch_guard(pred, block);
-            if let (Some((condition, required)), Some((test, outcome))) = (guard, edge)
-                && condition == test
-                && required != outcome
-            {
-                continue;
+            let mut required = outer.clone();
+            if let Some((condition, outcome)) = edge {
+                let opposite = (condition, !outcome);
+                if guard == Some(opposite) || required.contains(&opposite) {
+                    continue;
+                }
+                // A single-use condition cannot be tested again upstream.
+                if guard.is_some()
+                    && guard != edge
+                    && condition
+                        .get_first_use()
+                        .and_then(inkwell::values::BasicValueUse::get_next_use)
+                        .is_some()
+                    && !required.contains(&(condition, outcome))
+                {
+                    required.push((condition, outcome));
+                }
             }
             // Crossing the definition backwards can reach a different loop iteration.
             let before = guard
                 .or(edge)
                 .filter(|(cond, _)| cond.get_parent() != Some(pred));
-            work.push((pred, before));
+            required.retain(|(cond, _)| cond.get_parent() != Some(pred));
+            work.push((pred, before, required));
         }
     }
     false
@@ -1853,7 +1899,7 @@ fn validate_grouped_measurement_paths<'ctx>(
     }
 
     let function = entry.get_parent().ok_or("Missing parent of entry block")?;
-    let mut reachable = reachable_result_predecessors(entry);
+    let mut reachable = reachable_predecessors(entry, measurement_successors);
     let blocks: Vec<_> = function
         .get_basic_blocks()
         .into_iter()
@@ -1918,7 +1964,7 @@ fn validate_grouped_measurement_paths<'ctx>(
             if block == entry_index {
                 // Only groups that reached the entry need a guard-aware walk.
                 let incoming = guarded_predecessors
-                    .get_or_insert_with(|| reachable_result_predecessors(entry));
+                    .get_or_insert_with(|| reachable_predecessors(entry, measurement_successors));
                 for (bit, (sites, uses)) in (0..u64::BITS).zip(&batch) {
                     if mask & 1_u64.rotate_left(bit) != 0
                         && has_unmeasured_path(entry, incoming, sites, uses)
@@ -2307,7 +2353,7 @@ fn functions_reaching_result_calls<'ctx>(module: &Module<'ctx>) -> HashSet<Funct
         let Some(first) = caller.get_first_basic_block() else {
             continue;
         };
-        for block in reachable_result_predecessors(first).into_keys() {
+        for block in reachable_predecessors(first, result_cfg_successors).into_keys() {
             for instruction in block.get_instructions() {
                 if let Ok(call) = CallSiteValue::try_from(instruction)
                     && let Some(callee) = direct_callee(call)
