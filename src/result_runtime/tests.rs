@@ -1734,6 +1734,62 @@ fn consecutive_diamonds_validate_results_at_the_join_or_exit(#[case] read_at_exi
 }
 
 #[test]
+fn repeated_branch_condition_guards_measurement_and_read() {
+    for (qubit, taken) in [("null", false), ("inttoptr (i64 1 to ptr)", true)] {
+        let ll = qir(
+            &format!(
+                "entry:
+  call void @__quantum__qis__mz__body(ptr {qubit}, ptr null)
+  %guard = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %guard, label %measure, label %join
+measure:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 1 to ptr))
+  br label %join
+join:
+  br i1 %guard, label %read, label %exit
+read:
+  %value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  br label %exit
+exit:
+  %result = phi i1 [false, %join], [%value, %read]
+  %code = zext i1 %result to i64
+  ret i64 %code"
+            ),
+            "",
+            false,
+            false,
+        );
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, u64::from(taken));
+            let count = if taken { 2 } else { 1 };
+            assert_eq!((rt.reads, rt.decrements), (count, count));
+        }
+
+        // An opposite edge, a fresh measurement, or identical successors
+        // can each let the read bypass the measurement.
+        for invalid in [
+            ll.replace("label %read, label %exit", "label %exit, label %read"),
+            ll.replace(
+                "br i1 %guard, label %read",
+                "call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  %other = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %other, label %read",
+            ),
+            ll.replace("label %measure, label %join", "label %join, label %join"),
+        ] {
+            let bc = qir_ll_to_bc(&invalid).unwrap();
+            validate_qir(&bc, None).unwrap();
+            for level in [0, 2] {
+                assert_eq!(
+                    qir_to_qis(&bc, level, test_target(level), None).unwrap_err(),
+                    "Expected measurement handle"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn entry_results_require_a_measurement_on_every_path_to_a_join() {
     for operation in [
         "%value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))",

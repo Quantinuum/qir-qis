@@ -1723,15 +1723,14 @@ fn validate_entry_result_measurements<'ctx>(
                 .as_ref()
                 .ok_or("Failed to compute result dominance")?;
             let measurement_range = ranges.get(site);
-            if uses.iter().any(|block| {
+            if !uses.iter().any(|block| {
                 ranges.get(block).is_some_and(|use_range| {
                     block == site
                         || !measurement_range.is_some_and(|range| range.contains(&use_range.start))
                 })
             }) {
-                return Err("Expected measurement handle".into());
+                continue;
             }
-            continue;
         }
         // Results with the same measurement blocks have the same unmeasured
         // paths, including results with no measurement blocks at all.
@@ -1740,6 +1739,64 @@ fn validate_entry_result_measurements<'ctx>(
         uses_by_sites.entry(sites).or_default().extend(uses);
     }
     validate_grouped_measurement_paths(entry, uses_by_sites.into_iter())
+}
+
+/// A conditional edge fixes the value of its SSA condition. Neither a
+/// constant (including undef) nor two edges to the same block give a guard.
+fn branch_guard<'ctx>(
+    from: BasicBlock<'ctx>,
+    to: BasicBlock<'ctx>,
+) -> Option<(InstructionValue<'ctx>, bool)> {
+    let branch = from.get_terminator()?;
+    if branch.get_opcode() != InstructionOpcode::Br {
+        return None;
+    }
+    let condition = branch.get_operand(0)?.value()?.as_instruction_value()?;
+    let mut successors = result_cfg_successors(from);
+    let yes = successors.next()?;
+    let no = successors.next()?;
+    (yes != no).then_some((condition, yes == to))
+}
+
+/// Retry a failed structural check backwards from the reads. Keep one
+/// necessary branch outcome per path, without enumerating combinations.
+fn has_unmeasured_path<'ctx>(
+    entry: BasicBlock<'ctx>,
+    incoming: &HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>>,
+    sites: &[BasicBlock<'ctx>],
+    uses: &HashSet<BasicBlock<'ctx>>,
+) -> bool {
+    let mut work: Vec<_> = uses.iter().map(|&block| (block, None)).collect();
+    let mut seen = HashSet::new();
+    while let Some((block, guard)) = work.pop() {
+        if block == entry {
+            return true;
+        }
+        if !seen.insert((block, guard)) {
+            continue;
+        }
+        for &pred in incoming.get(&block).into_iter().flatten() {
+            if sites
+                .binary_search_by_key(&pred.as_mut_ptr(), BasicBlock::as_mut_ptr)
+                .is_ok()
+            {
+                continue;
+            }
+            let edge = branch_guard(pred, block);
+            if let (Some((condition, required)), Some((test, outcome))) = (guard, edge)
+                && condition == test
+                && required != outcome
+            {
+                continue;
+            }
+            // Crossing the definition backwards can reach a different loop iteration.
+            let before = guard
+                .or(edge)
+                .filter(|(cond, _)| cond.get_parent() != Some(pred));
+            work.push((pred, before));
+        }
+    }
+    false
 }
 
 #[allow(
@@ -1772,6 +1829,7 @@ fn validate_grouped_measurement_paths<'ctx>(
         .into_iter()
         .map(|(_, incoming)| incoming.into_iter().map(|block| indices[&block]).collect())
         .collect();
+    drop(reachable);
 
     let mut pending = vec![0; predecessors.len()];
     let mut unexplored = vec![u64::MAX; predecessors.len()];
@@ -1785,17 +1843,20 @@ fn validate_grouped_measurement_paths<'ctx>(
     };
     // A word tracks unmeasured paths for a batch of site groups. Bits stop
     // propagating at a measurement or after they have visited a block.
+    let mut guarded_predecessors = None;
+    let mut batch = Vec::new();
     while groups.peek().is_some() {
         unexplored.fill(u64::MAX);
+        batch.clear();
         for (bit, (sites, uses)) in (0..u64::BITS).zip(groups.by_ref()) {
             let mask = 1_u64.rotate_left(bit);
-            for site in sites {
-                if let Some(&index) = indices.get(&site) {
+            for site in &sites {
+                if let Some(&index) = indices.get(site) {
                     unexplored[index] &= !mask;
                 }
             }
-            for use_block in uses {
-                let Some(&index) = indices.get(&use_block) else {
+            for use_block in &uses {
+                let Some(&index) = indices.get(use_block) else {
                     continue;
                 };
                 if index == entry_index {
@@ -1807,6 +1868,7 @@ fn validate_grouped_measurement_paths<'ctx>(
                     enqueue(predecessor, mask, &mut pending, &mut work);
                 }
             }
+            batch.push((sites, uses));
         }
         while let Some(block) = work.pop() {
             let mask = std::mem::take(&mut pending[block]) & unexplored[block];
@@ -1814,7 +1876,16 @@ fn validate_grouped_measurement_paths<'ctx>(
                 continue;
             }
             if block == entry_index {
-                return Err("Expected measurement handle".into());
+                // Only groups that reached the entry need a guard-aware walk.
+                let incoming = guarded_predecessors
+                    .get_or_insert_with(|| reachable_result_predecessors(entry));
+                for (bit, (sites, uses)) in (0..u64::BITS).zip(&batch) {
+                    if mask & 1_u64.rotate_left(bit) != 0
+                        && has_unmeasured_path(entry, incoming, sites, uses)
+                    {
+                        return Err("Expected measurement handle".into());
+                    }
+                }
             }
             unexplored[block] &= !mask;
             for &predecessor in &predecessors[block] {
