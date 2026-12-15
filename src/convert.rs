@@ -1595,9 +1595,7 @@ pub(crate) fn extract_label_from_tag(full_tag: &str) -> &str {
         .map_or(full_tag, |(_, label)| label)
 }
 
-/// Handles the output of a tuple or array by creating a new global variable
-/// and recording the output. The original mapping stays available to scalar
-/// results that reuse the same input tag.
+/// Records a tuple or array and updates the caller's mapping to its new global.
 ///
 /// # Errors
 /// Returns an error if the output cannot be handled.
@@ -1608,16 +1606,20 @@ pub fn handle_tuple_or_array_output<'a, S: BuildHasher>(
     global_mapping: &mut HashMap<String, GlobalValue<'a>, S>,
     fn_name: &str,
 ) -> Result<(), String> {
-    lower_tuple_or_array_output(ctx, module, instr, global_mapping, fn_name)
+    let (old_name, new_global) =
+        lower_tuple_or_array_output(ctx, module, instr, global_mapping, fn_name)?;
+    global_mapping.insert(old_name, new_global);
+    Ok(())
 }
 
+/// Internal lowering keeps the original mapping for scalar results sharing the tag.
 pub(crate) fn lower_tuple_or_array_output<'a, S: BuildHasher>(
     ctx: &'a Context,
     module: &Module<'a>,
     instr: InstructionValue,
     global_mapping: &HashMap<String, GlobalValue<'a>, S>,
     fn_name: &str,
-) -> Result<(), String> {
+) -> Result<(String, GlobalValue<'a>), String> {
     let args: Vec<BasicValueEnum> = (0..instr.get_num_operands())
         .map(|i| {
             let op = instr
@@ -1670,7 +1672,7 @@ pub(crate) fn lower_tuple_or_array_output<'a, S: BuildHasher>(
     let fn_type = ctx.void_type().fn_type(param_types, false);
     let print_func = get_or_create_function(module, "print_int", fn_type);
     record_classical_output(ctx, instr, new_global, print_func, length)?;
-    Ok(())
+    Ok((old_name, new_global))
 }
 
 #[cfg(test)]
@@ -2357,10 +2359,16 @@ merge:
             )
             .unwrap();
 
-            assert_eq!(global_mapping[&format!("{name}_array")], global);
-            let new_global = module.get_global(&format!("res_{name}")).unwrap();
+            // Check that output global mapping was updated
+            let new_global = &global_mapping[&format!("{name}_array")];
+            let new_name = new_global
+                .get_name()
+                .to_str()
+                .expect("updated global name should be utf8");
+            assert!(new_name.starts_with("res_"));
             assert_eq!(expected_tag, "QIRARRAY");
-            let label = get_string_label(new_global).expect("array output should have a tag");
+            let label =
+                get_string_label(*new_global).expect("updated global should remain a string");
             assert!(label.contains(expected_tag));
             assert!(label.ends_with(name));
 
@@ -2432,9 +2440,14 @@ merge:
         )
         .unwrap();
 
-        assert_eq!(global_mapping["tuple_out"], global);
-        let new_global = module.get_global("res_tuple").unwrap();
-        let label = get_string_label(new_global).expect("tuple output should have a tag");
+        // Check that output global mapping was updated
+        let new_global = &global_mapping["tuple_out"];
+        let new_name = new_global
+            .get_name()
+            .to_str()
+            .expect("updated global name should be utf8");
+        assert!(new_name.starts_with("res_"));
+        let label = get_string_label(*new_global).expect("updated global should remain a string");
         assert!(label.contains("QIRTUPLE"));
         assert!(label.ends_with("tuple"));
     }
