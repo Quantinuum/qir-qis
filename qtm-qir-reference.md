@@ -203,7 +203,7 @@ For entry-only scalar operations, measure each result on every path to a read or
 - **Literal IDs only.** The compiler checks measurement availability during translation and uses SSA or compact invocation-local slots, even with `arrays=true`.
 - **Computed IDs.** With `arrays=true`, IDs may also flow through `select` and `phi`. A computed ID can alias any literal ID, so each invocation reserves `required_num_results` slots. The runtime checks bounds before indexing and checks for a measurement before each read or scalar output, including those using literal IDs.
 
-Result-array output or result operations in helpers select a shared table. Helpers can receive static IDs as parameters without enabling arrays.
+Result-array output or result operations in helpers select a shared table. Helpers can receive static IDs as parameters without enabling arrays. The shared table currently returns `false` for unmeasured results. For consistent behavior across storage modes, measure each result before reading or recording it.
 
 ### Dynamic Allocation and Arrays
 

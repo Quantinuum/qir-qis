@@ -3873,8 +3873,8 @@ exit:
     }
 }
 
-#[test]
-fn invalid_static_result_operands_are_not_computed_ids() {
+#[rstest::rstest]
+fn invalid_static_result_operands_are_not_computed_ids(#[values(false, true)] in_helper: bool) {
     for (setup, operand) in [
         ("", "@tag"),
         ("", "undef"),
@@ -3889,14 +3889,19 @@ fn invalid_static_result_operands_are_not_computed_ids() {
         ("%id = inttoptr i128 18446744073709551616 to ptr", "%id"),
         ("", "inttoptr (i128 18446744073709551616 to ptr)"),
     ] {
-        let ll = qir(
-            &format!(
-                "entry:\n {setup}\n call void @__quantum__qis__mz__body(ptr null, ptr {operand})\n ret i64 0"
-            ),
-            "",
-            false,
-            true,
+        let body = format!(
+            "entry:\n {setup}\n call void @__quantum__qis__mz__body(ptr null, ptr {operand})\n ret i64 0"
         );
+        let ll = if in_helper {
+            qir(
+                "entry:\n %v = call i64 @measure()\n ret i64 %v",
+                &format!("define i64 @measure() {{\n{body}\n}}"),
+                false,
+                false,
+            )
+        } else {
+            qir(&body, "", false, true)
+        };
         assert_rejected(&ll, "Invalid static result ID");
     }
 }

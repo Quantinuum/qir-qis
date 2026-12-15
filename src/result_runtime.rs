@@ -556,7 +556,7 @@ pub fn validate_result_calls(ctx: &Context, module: &Module<'_>) -> ResultValida
 
 /// Check direct operands only. IDs carried through memory or control flow
 /// still need a checked lookup at runtime.
-fn is_computed_result_id(result: PointerValue<'_>) -> bool {
+fn allows_computed_result_operand(result: PointerValue<'_>) -> bool {
     let Some(instruction) = result.as_instruction_value() else {
         // Helper parameters can carry IDs, but an undecodable constant cannot.
         return !result.is_const();
@@ -599,7 +599,7 @@ fn validate_result_operands(
                 return Err("Scalar result operations require at least one static result".into());
             }
             Err(error) if computed_ids => {
-                if !is_computed_result_id(result) {
+                if !allows_computed_result_operand(result) {
                     return Err(format!("Invalid static result ID for `{name}`: {error}"));
                 }
             }
