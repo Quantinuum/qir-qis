@@ -49,6 +49,12 @@ pub enum ResultOp {
     MeasureReset,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarAccess {
+    Measure,
+    Read,
+}
+
 impl ResultOp {
     const ALL: [(&str, Self); 10] = [
         ("__quantum__rt__result_allocate", Self::Allocate),
@@ -119,16 +125,22 @@ impl ResultOp {
         Some(format!("{name} requires {requirement}"))
     }
 
-    pub(crate) const fn result_operand(self) -> Option<u32> {
+    const fn scalar_access(self) -> Option<(ScalarAccess, u32)> {
         match self {
-            Self::Read | Self::Output => Some(0),
-            Self::Measure | Self::MeasureAlias | Self::MeasureReset => Some(1),
+            Self::Read | Self::Output => Some((ScalarAccess::Read, 0)),
+            Self::Measure | Self::MeasureAlias | Self::MeasureReset => {
+                Some((ScalarAccess::Measure, 1))
+            }
             Self::Allocate
             | Self::Release
             | Self::ArrayAllocate
             | Self::ArrayRelease
             | Self::ArrayOutput => None,
         }
+    }
+
+    pub(crate) fn result_operand(self) -> Option<u32> {
+        self.scalar_access().map(|(_, index)| index)
     }
 
     const fn tag_operand(self) -> Option<u32> {
@@ -1421,7 +1433,7 @@ fn helpers_use_results(module: &Module<'_>, entry: FunctionValue<'_>) -> bool {
         })
 }
 
-fn entry_scalar_result_calls(block: BasicBlock<'_>) -> Result<Vec<(ResultOp, u64)>, String> {
+fn entry_scalar_result_calls(block: BasicBlock<'_>) -> Result<Vec<(ScalarAccess, u64)>, String> {
     use inkwell::values::{BasicValueEnum, Operand};
 
     block
@@ -1431,7 +1443,7 @@ fn entry_scalar_result_calls(block: BasicBlock<'_>) -> Result<Vec<(ResultOp, u64
             let callee = call.get_called_fn_value()?;
             let name = callee.get_name();
             let op = name.to_str().ok().and_then(ResultOp::from_name)?;
-            let index = op.result_operand()?;
+            let (access, index) = op.scalar_access()?;
             Some(
                 instruction
                     .get_operand(index)
@@ -1443,13 +1455,13 @@ fn entry_scalar_result_calls(block: BasicBlock<'_>) -> Result<Vec<(ResultOp, u64
                         };
                         crate::convert::get_result_index(pointer)
                     })
-                    .map(|id| (op, id)),
+                    .map(|id| (access, id)),
             )
         })
         .collect()
 }
 
-type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<(ResultOp, u64)>)>;
+type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<(ScalarAccess, u64)>)>;
 
 fn result_cfg_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
     block.get_terminator().into_iter().flat_map(|terminator| {
@@ -1681,16 +1693,12 @@ fn validate_entry_result_measurements<'ctx>(
     let mut measurements = HashMap::<u64, HashSet<_>>::new();
     let mut early_uses = HashMap::<u64, HashSet<_>>::new();
     for (&block, (_, calls)) in blocks {
-        for &(op, id) in calls {
-            if matches!(
-                op,
-                ResultOp::Measure | ResultOp::MeasureAlias | ResultOp::MeasureReset
-            ) {
+        for &(access, id) in calls {
+            if access == ScalarAccess::Measure {
                 measurements.entry(id).or_default().insert(block);
-            } else if matches!(op, ResultOp::Read | ResultOp::Output)
-                && !measurements
-                    .get(&id)
-                    .is_some_and(|sites| sites.contains(&block))
+            } else if !measurements
+                .get(&id)
+                .is_some_and(|sites| sites.contains(&block))
             {
                 early_uses.entry(id).or_default().insert(block);
             }
@@ -1849,22 +1857,17 @@ fn entry_result_lowering<'ctx>(
             // with result operations can change the order of the SSA cache.
             lexical_order &= *lexical_index == seen_result_blocks;
             seen_result_blocks = seen_result_blocks.saturating_add(1);
-            for &(op, id) in calls {
-                match op {
-                    ResultOp::Measure | ResultOp::MeasureAlias | ResultOp::MeasureReset => {
+            for &(access, id) in calls {
+                match access {
+                    ScalarAccess::Measure => {
                         overwritten |= pending.insert(id, true) == Some(true);
                     }
-                    ResultOp::Read | ResultOp::Output => {
+                    ScalarAccess::Read => {
                         let Some(future) = pending.get_mut(&id) else {
                             return EntryResultLowering::ValidateSlots;
                         };
                         *future = false;
                     }
-                    ResultOp::Allocate
-                    | ResultOp::Release
-                    | ResultOp::ArrayAllocate
-                    | ResultOp::ArrayRelease
-                    | ResultOp::ArrayOutput => {}
                 }
             }
         }

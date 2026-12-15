@@ -105,6 +105,12 @@ compiler allocations, validation and translation accept at most 65,535
 statically declared qubits and 65,535 statically declared results. The Rust
 constants `MAX_STATIC_QUBITS` and `MAX_STATIC_RESULTS` expose these limits.
 
+When entry-only scalar static results need more than 256 invocation-local slots,
+the runtime must provide `heap_alloc` and `heap_free`. Straight-line programs
+that keep results in SSA need no slots, even above 256 declared results.
+See the [QIR reference](qtm-qir-reference.md#dynamic-allocation-and-arrays)
+for measurement and native call requirements.
+
 ## Platform Notes
 
 Windows support is functional, but a few LLVM integration paths still differ from Linux and macOS:
