@@ -1481,17 +1481,39 @@ fn result_cfg_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlo
     })
 }
 
+fn literal_successor(term: InstructionValue<'_>) -> Option<usize> {
+    use inkwell::values::BasicValueEnum;
+
+    if !matches!(
+        term.get_opcode(),
+        InstructionOpcode::Br | InstructionOpcode::Switch
+    ) {
+        return None;
+    }
+    let BasicValueEnum::IntValue(selector) = term.get_operand(0)?.value()? else {
+        return None;
+    };
+    if !selector.is_constant_int() {
+        return None;
+    }
+    if term.get_opcode() == InstructionOpcode::Br {
+        // LLVM lists the true successor first.
+        return Some(usize::from(selector.is_null()));
+    }
+    // Switch operands are (selector, default), then (literal, destination)
+    // pairs. LLVM interns integer constants, so identity works at any width.
+    for (index, case) in term.get_operands().step_by(2).enumerate().skip(1) {
+        if case?.value()? == selector {
+            return Some(index);
+        }
+    }
+    Some(0)
+}
+
 // Only measurement availability can ignore untaken edges. LLVM verification
-// and cleanup still need the structural CFG, including both arms of a branch.
+// and cleanup still need the structural CFG.
 fn measurement_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
-    let taken = block
-        .get_terminator()
-        .filter(|term| term.get_opcode() == InstructionOpcode::Br)
-        .and_then(|branch| branch.get_operand(0)?.value())
-        .and_then(|value| inkwell::values::IntValue::try_from(value).ok())
-        .and_then(inkwell::values::IntValue::get_zero_extended_constant)
-        .map(|value| usize::from(value == 0));
-    // LLVM lists the true successor first.
+    let taken = block.get_terminator().and_then(literal_successor);
     result_cfg_successors(block)
         .enumerate()
         .filter_map(move |(index, next)| taken.is_none_or(|arm| arm == index).then_some(next))
@@ -1817,23 +1839,85 @@ fn branch_guard<'ctx>(
 
 type Guard<'ctx> = (InstructionValue<'ctx>, bool);
 
-/// Intersect outer requirements first. If that loses information and exposes
-/// a path to entry, retry with the alternatives kept separate.
-fn has_unmeasured_path<'ctx>(
+struct GuardedCfg<'ctx> {
     entry: BasicBlock<'ctx>,
-    incoming: &HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>>,
+    incoming: HashMap<BasicBlock<'ctx>, Vec<(BasicBlock<'ctx>, Option<Guard<'ctx>>)>>,
+    repeated: HashSet<InstructionValue<'ctx>>,
+}
+
+impl<'ctx> GuardedCfg<'ctx> {
+    fn from_predecessors(
+        entry: BasicBlock<'ctx>,
+        predecessors: HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>>,
+    ) -> Self {
+        let mut seen = HashSet::new();
+        let mut repeated = HashSet::new();
+        let mut incoming = HashMap::with_capacity(predecessors.len());
+        for (block, preds) in predecessors {
+            let mut edges = Vec::with_capacity(preds.len());
+            for pred in preds {
+                let guard = branch_guard(pred, block);
+                // Count each conditional branch once, on its true edge.
+                // Only another branch on the same SSA value can contradict it.
+                if let Some((condition, true)) = guard
+                    && !seen.insert(condition)
+                {
+                    repeated.insert(condition);
+                }
+                edges.push((pred, guard));
+            }
+            incoming.insert(block, edges);
+        }
+        Self {
+            entry,
+            incoming,
+            repeated,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum MeasurementCheck {
+    Measured,
+    Unmeasured,
+    Exhausted,
+}
+
+// Share proofs across results with the same measurement sites. Only split
+// an inconclusive group, so unrelated reads cannot spend each other's budget.
+fn has_unmeasured_path<'ctx>(
+    cfg: &GuardedCfg<'ctx>,
     sites: &[BasicBlock<'ctx>],
     uses: &HashSet<BasicBlock<'ctx>>,
 ) -> bool {
+    match check_measurement_paths(cfg, sites, uses.iter().copied()) {
+        MeasurementCheck::Measured => false,
+        MeasurementCheck::Unmeasured => true,
+        MeasurementCheck::Exhausted => {
+            uses.len() == 1
+                || uses.iter().any(|&block| {
+                    check_measurement_paths(cfg, sites, std::iter::once(block))
+                        != MeasurementCheck::Measured
+                })
+        }
+    }
+}
+
+/// Intersect outer requirements first. If that loses information and exposes
+/// a path to entry, retry with the alternatives kept separate.
+fn check_measurement_paths<'ctx>(
+    cfg: &GuardedCfg<'ctx>,
+    sites: &[BasicBlock<'ctx>],
+    uses: impl Iterator<Item = BasicBlock<'ctx>> + Clone,
+) -> MeasurementCheck {
     // Bound the extra search even when each diamond doubles the alternatives.
     const REFINEMENT_BUDGET: usize = 65_536;
     let mut merged = false;
     let mut seen = HashMap::<_, Vec<Guard<'ctx>>>::new();
-    let reaches_entry = walk_unmeasured_paths(
-        entry,
-        incoming,
+    let result = walk_unmeasured_paths(
+        cfg,
         sites,
-        uses,
+        uses.clone(),
         usize::MAX,
         |block, guard, outer| {
             match seen.entry((block, guard)) {
@@ -1854,14 +1938,13 @@ fn has_unmeasured_path<'ctx>(
             true
         },
     );
-    if !reaches_entry || !merged {
-        return reaches_entry;
+    if result != MeasurementCheck::Unmeasured || !merged {
+        return result;
     }
     drop(seen);
     let mut alternatives = HashSet::new();
     walk_unmeasured_paths(
-        entry,
-        incoming,
+        cfg,
         sites,
         uses,
         REFINEMENT_BUDGET,
@@ -1870,65 +1953,56 @@ fn has_unmeasured_path<'ctx>(
 }
 
 fn walk_unmeasured_paths<'ctx>(
-    entry: BasicBlock<'ctx>,
-    incoming: &HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>>,
+    cfg: &GuardedCfg<'ctx>,
     sites: &[BasicBlock<'ctx>],
-    uses: &HashSet<BasicBlock<'ctx>>,
+    uses: impl Iterator<Item = BasicBlock<'ctx>>,
     mut budget: usize,
     mut visit: impl FnMut(BasicBlock<'ctx>, Option<Guard<'ctx>>, &mut Vec<Guard<'ctx>>) -> bool,
-) -> bool {
-    let mut work: Vec<_> = uses
-        .iter()
-        .map(|&block| (block, None, Vec::new()))
-        .collect();
+) -> MeasurementCheck {
+    let mut work: Vec<_> = uses.map(|block| (block, None, Vec::new())).collect();
     while let Some((block, guard, mut outer)) = work.pop() {
-        if block == entry {
-            return true;
+        if block == cfg.entry {
+            return MeasurementCheck::Unmeasured;
         }
         if !visit(block, guard, &mut outer) {
             continue;
         }
-        for &pred in incoming.get(&block).into_iter().flatten() {
+        for &(pred, edge) in cfg.incoming.get(&block).into_iter().flatten() {
             if sites
                 .binary_search_by_key(&pred.as_mut_ptr(), BasicBlock::as_mut_ptr)
                 .is_ok()
             {
                 continue;
             }
-            // Charge the edge and its facts before copying them. If the retry
-            // runs out of work, retain the first walk's conservative rejection.
+            // Charge the edge and its facts before copying them.
             let Some(remaining) = budget.checked_sub(outer.len().saturating_add(1)) else {
-                return true;
+                return MeasurementCheck::Exhausted;
             };
             budget = remaining;
-            let edge = branch_guard(pred, block);
             // Crossing a definition can reach a different loop iteration.
             // Let a still-live edge replace an expired inner guard.
-            let before = guard
-                .filter(|(cond, _)| cond.get_parent() != Some(pred))
-                .or_else(|| edge.filter(|(cond, _)| cond.get_parent() != Some(pred)));
+            let live_upstream = |(condition, _): &Guard<'ctx>| condition.get_parent() != Some(pred);
+            let upstream_guard = guard
+                .filter(live_upstream)
+                .or_else(|| edge.filter(live_upstream));
             let mut required = outer.clone();
             if let Some((condition, outcome)) = edge {
                 let opposite = (condition, !outcome);
                 if guard == Some(opposite) || required.contains(&opposite) {
                     continue;
                 }
-                // A single-use condition cannot be tested again upstream.
-                if before != edge
-                    && condition
-                        .get_first_use()
-                        .and_then(inkwell::values::BasicValueUse::get_next_use)
-                        .is_some()
+                if upstream_guard != edge
+                    && cfg.repeated.contains(&condition)
                     && !required.contains(&(condition, outcome))
                 {
                     required.push((condition, outcome));
                 }
             }
-            required.retain(|(cond, _)| cond.get_parent() != Some(pred));
-            work.push((pred, before, required));
+            required.retain(live_upstream);
+            work.push((pred, upstream_guard, required));
         }
     }
-    false
+    MeasurementCheck::Measured
 }
 
 #[allow(
@@ -1949,19 +2023,18 @@ fn validate_grouped_measurement_paths<'ctx>(
     let blocks: Vec<_> = function
         .get_basic_blocks()
         .into_iter()
-        .filter_map(|block| reachable.remove(&block).map(|incoming| (block, incoming)))
+        .filter(|block| reachable.contains_key(block))
         .collect();
     let indices: HashMap<_, _> = blocks
         .iter()
         .enumerate()
-        .map(|(index, (block, _))| (*block, index))
+        .map(|(index, &block)| (block, index))
         .collect();
     let entry_index = indices[&entry];
     let predecessors: Vec<Vec<_>> = blocks
         .into_iter()
-        .map(|(_, incoming)| incoming.into_iter().map(|block| indices[&block]).collect())
+        .map(|block| reachable[&block].iter().map(|pred| indices[pred]).collect())
         .collect();
-    drop(reachable);
 
     let mut pending = vec![0; predecessors.len()];
     let mut unexplored = vec![u64::MAX; predecessors.len()];
@@ -1975,7 +2048,7 @@ fn validate_grouped_measurement_paths<'ctx>(
     };
     // A word tracks unmeasured paths for a batch of site groups. Bits stop
     // propagating at a measurement or after they have visited a block.
-    let mut guarded_predecessors = None;
+    let mut guarded_cfg = None;
     let mut batch = Vec::new();
     while groups.peek().is_some() {
         unexplored.fill(u64::MAX);
@@ -2009,12 +2082,11 @@ fn validate_grouped_measurement_paths<'ctx>(
             }
             if block == entry_index {
                 // Only groups that reached the entry need a guard-aware walk.
-                let incoming = guarded_predecessors
-                    .get_or_insert_with(|| reachable_predecessors(entry, measurement_successors));
+                let cfg = guarded_cfg.get_or_insert_with(|| {
+                    GuardedCfg::from_predecessors(entry, std::mem::take(&mut reachable))
+                });
                 for (bit, (sites, uses)) in (0..u64::BITS).zip(&batch) {
-                    if mask & 1_u64.rotate_left(bit) != 0
-                        && has_unmeasured_path(entry, incoming, sites, uses)
-                    {
+                    if mask & 1_u64.rotate_left(bit) != 0 && has_unmeasured_path(cfg, sites, uses) {
                         return Err("Expected measurement handle".into());
                     }
                 }

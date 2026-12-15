@@ -1843,19 +1843,51 @@ fn consecutive_diamonds_validate_results_at_the_join_or_exit(#[case] read_at_exi
     }
 }
 
+fn assert_measurement_proof_fails(ll: &str) {
+    let bc = qir_ll_to_bc(ll).unwrap();
+    validate_qir(&bc, None).unwrap();
+    for level in [0, 2] {
+        assert_eq!(
+            qir_to_qis(&bc, level, test_target(level), None).unwrap_err(),
+            "Expected measurement handle"
+        );
+    }
+}
+
 #[test]
-fn constant_branch_must_take_the_measurement_edge() {
-    for (condition, targets, safe) in [
-        ("true", "label %measure, label %join", true),
-        ("false", "label %join, label %measure", true),
-        ("false", "label %measure, label %join", false),
-        ("true", "label %join, label %measure", false),
-        ("undef", "label %measure, label %join", false),
+fn constant_branch_or_switch_must_take_the_measurement_edge() {
+    for (terminator, safe) in [
+        ("br i1 true, label %measure, label %join", true),
+        ("br i1 false, label %join, label %measure", true),
+        ("br i1 false, label %measure, label %join", false),
+        ("br i1 true, label %join, label %measure", false),
+        ("br i1 undef, label %measure, label %join", false),
+        (
+            "switch i8 -1, label %join [i8 2, label %join i8 255, label %measure]",
+            true,
+        ),
+        ("switch i64 0, label %measure [i64 1, label %join]", true),
+        ("switch i64 1, label %measure [i64 1, label %join]", false),
+        ("switch i64 0, label %join [i64 1, label %measure]", false),
+        ("switch i8 undef, label %measure [i8 1, label %join]", false),
+        (
+            "switch i8 poison, label %measure [i8 1, label %join]",
+            false,
+        ),
+        (
+            "%id = add i8 0, 1\n  switch i8 %id, label %measure [i8 1, label %join]",
+            false,
+        ),
+        // The selector and the first case have the same low 64 bits.
+        (
+            "switch i128 18446744073709551616, label %join [i128 0, label %join i128 18446744073709551616, label %measure]",
+            true,
+        ),
     ] {
         let ll = qir(
             &format!(
                 "entry:
-  br i1 {condition}, {targets}
+  {terminator}
 measure:
   call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
   br label %join
@@ -1868,18 +1900,13 @@ join:
             false,
             false,
         );
-        let bc = qir_ll_to_bc(&ll).unwrap();
-        validate_qir(&bc, None).unwrap();
-        for level in [0, 2] {
-            if safe {
+        if safe {
+            for level in [0, 2] {
                 let rt = execute(&ll, level, None, 1);
                 assert_eq!((rt.reads, rt.decrements), (1, 1));
-            } else {
-                assert_eq!(
-                    qir_to_qis(&bc, level, test_target(level), None).unwrap_err(),
-                    "Expected measurement handle"
-                );
             }
+        } else {
+            assert_measurement_proof_fails(&ll);
         }
     }
 }
@@ -2019,18 +2046,167 @@ exit:
     }
 }
 
-#[test]
-fn independent_diamonds_do_not_exhaust_a_proven_guard() {
-    // Each extra condition has two uses. Enumerating all their combinations
-    // would exhaust the retry budget even though g alone proves the read safe.
-    let mut body = format!("entry:\n{}\n", guard_measurement("g", 1));
-    for i in 0..16 {
+fn independent_diamonds(count: usize, repeat_branch: bool) -> (String, String) {
+    let mut conditions = String::new();
+    let mut blocks = String::new();
+    for i in 0..count {
+        writeln!(conditions, "  %d{i} = icmp eq i64 {i}, 0").unwrap();
+        let left = if repeat_branch {
+            format!("br i1 %d{i}, label %next{i}, label %exit")
+        } else {
+            format!("%other{i} = xor i1 %d{i}, true\n  br label %next{i}")
+        };
         writeln!(
-            body,
-            "  %d{i} = icmp eq i64 {i}, 0\n  %other{i} = xor i1 %d{i}, true"
+            blocks,
+            "  br i1 %d{i}, label %left{i}, label %right{i}
+left{i}: {left}
+right{i}: br label %next{i}
+next{i}:"
         )
         .unwrap();
     }
+    (conditions, blocks)
+}
+
+// Both IDs are measured when a != b. The reads repeat that test after
+// traversing independent diamonds, then branch on different conditions.
+fn guarded_result_pair(reads: &[u8], diamonds: (String, String)) -> String {
+    let (conditions, blocks) = diamonds;
+    let mut body = String::from("entry:\n");
+    for (name, qubit) in [("a", 1), ("b", 0), ("c", 1), ("d", 1)] {
+        writeln!(body, "{}", guard_measurement(name, qubit)).unwrap();
+    }
+    body.push_str(&conditions);
+    body.push_str(
+        "  br i1 %a, label %yes, label %no
+yes:
+  br i1 %b, label %join, label %measure
+no:
+  br i1 %b, label %measure, label %join
+measure:
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 2 to ptr))
+  br label %join
+join:\n",
+    );
+    body.push_str(&blocks);
+    let read = |id| {
+        if reads.contains(&id) {
+            format!(
+                "  %r{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))"
+            )
+        } else {
+            String::new()
+        }
+    };
+    write!(
+        body,
+        "  br i1 %a, label %left, label %right
+left:
+  br i1 %b, label %exit, label %inner
+right:
+  br i1 %b, label %inner, label %exit
+inner:
+  br i1 %c, label %read1, label %second
+read1:
+{}
+  br label %second
+second:
+  br i1 %d, label %read2, label %exit
+read2:
+{}
+  br label %exit
+exit:
+  ret i64 0",
+        read(1),
+        read(2)
+    )
+    .unwrap();
+    qir(&body, "", false, false).replace(
+        "\"required_num_results\"=\"2\"",
+        "\"required_num_results\"=\"3\"",
+    )
+}
+
+fn with_unmeasured_read(ll: &str) -> String {
+    // Queue the bypass first so the backwards walk visits it last, after
+    // the expensive alternatives. Exhaustion must never hide this path.
+    ll.replace(
+        "  br i1 %a, label %yes",
+        "  br i1 %d, label %read1, label %start\nstart:\n  br i1 %a, label %yes",
+    )
+}
+
+#[test]
+fn refinement_budget_is_independent_for_reads_with_shared_measurements() {
+    for reads in [&[1][..], &[2], &[1, 2]] {
+        let ll = guarded_result_pair(reads, independent_diamonds(8, true));
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, 0);
+            assert_eq!((rt.reads, rt.decrements), (4 + reads.len(), 6));
+        }
+    }
+    // Splitting the group must still fail if an individual proof runs out of budget.
+    let ll = guarded_result_pair(&[1, 2], independent_diamonds(9, true));
+    assert_measurement_proof_fails(&with_unmeasured_read(&ll));
+}
+
+#[test]
+fn refinement_respects_a_literal_switch_before_the_measurements() {
+    let ll = guarded_result_pair(&[1, 2], independent_diamonds(8, true)).replace(
+        "  br i1 %a, label %yes",
+        "  switch i8 0, label %read2 [i8 0, label %start]\nstart:\n  br i1 %a, label %yes",
+    );
+    assert_measurement_proof_fails(&ll.replace("switch i8 0", "switch i8 1"));
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (6, 6));
+    }
+}
+
+#[test]
+fn refinement_budget_rejects_an_incomplete_proof() {
+    let chain = |prefix: &str, count: usize| {
+        let mut blocks = String::new();
+        for i in 0..count {
+            writeln!(blocks, "  br label %{prefix}{i}\n{prefix}{i}:").unwrap();
+        }
+        blocks
+    };
+    // The first read costs 35,837 units. After five diamonds backwards,
+    // 64 alternatives carry seven outer guards each. Each added edge there
+    // costs 64 * 8, bringing the total to 65,533. Edges at the read cost one.
+    let ll = guarded_result_pair(&[1], independent_diamonds(8, true))
+        .replace("next2:\n", &format!("next2:\n{}", chain("middle", 58)));
+    for extra in [2, 3, 4] {
+        let padded = ll.replace("read1:\n", &format!("read1:\n{}", chain("tail", extra)));
+        assert_measurement_proof_fails(&with_unmeasured_read(&padded));
+        if extra <= 3 {
+            for level in [0, 2] {
+                let rt = execute(&padded, level, None, 0);
+                assert_eq!((rt.reads, rt.decrements), (5, 6));
+            }
+        } else {
+            assert_measurement_proof_fails(&padded);
+        }
+    }
+}
+
+#[test]
+fn refinement_ignores_non_branch_uses_of_conditions() {
+    let ll = guarded_result_pair(&[1, 2], independent_diamonds(20, false));
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (6, 6));
+    }
+}
+
+#[test]
+fn independent_diamonds_do_not_exhaust_a_proven_guard() {
+    // Each extra condition guards two branches. Enumerating all combinations
+    // would exhaust the retry budget even though g alone proves the read safe.
+    let (conditions, blocks) = independent_diamonds(16, true);
+    let mut body = format!("entry:\n{}\n{conditions}", guard_measurement("g", 1));
     body.push_str(
         "  br i1 %g, label %measure, label %join
 measure:
@@ -2038,16 +2214,7 @@ measure:
   br label %join
 join:\n",
     );
-    for i in 0..16 {
-        writeln!(
-            body,
-            "  br i1 %d{i}, label %left{i}, label %right{i}
-left{i}: br label %next{i}
-right{i}: br label %next{i}
-next{i}:"
-        )
-        .unwrap();
-    }
+    body.push_str(&blocks);
     body.push_str(
         "  br i1 %g, label %read, label %exit
 read:

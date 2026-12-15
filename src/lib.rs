@@ -3401,10 +3401,12 @@ pub fn qir_to_qis(
 ///
 /// # Errors
 /// Returns an error string when translation fails. Entry-only scalar static
-/// reads and output fail with `Expected measurement handle` if a control-flow
-/// path reaches them before measurement. An entry `musttail` requiring cleanup
-/// fails if the callee can reach a static result operation. Missing required
-/// `nounwind` or `nocallback` annotations and `invoke` or `callbr` instructions also fail.
+/// reads and output fail with `Expected measurement handle` if the compiler
+/// cannot prove a prior measurement on every path. This includes cases where
+/// analyzing correlated branches exceeds the search budget.
+/// An entry `musttail` requiring cleanup fails if the callee can reach a
+/// static result operation. Missing required `nounwind` or `nocallback`
+/// annotations and `invoke` or `callbr` instructions also fail.
 #[allow(
     clippy::too_many_lines,
     reason = "ordered translation pipeline keeps validation, storage initialization, lowering, and cleanup together"
