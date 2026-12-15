@@ -1884,6 +1884,185 @@ join:
     }
 }
 
+fn guard_measurement(name: &str, qubit: u64) -> String {
+    format!(
+        "  call void @__quantum__qis__mz__body(ptr inttoptr (i64 {qubit} to ptr), ptr null)
+  %{name} = call i1 @__quantum__rt__read_result(ptr null)"
+    )
+}
+
+#[test]
+fn correlated_inequality_guards_measurement_and_read() {
+    for (a, b) in [(1, 0), (0, 1), (0, 0), (1, 1)] {
+        let body = format!(
+            "entry:
+{}
+{}
+{}
+  br i1 %a, label %yes, label %no
+yes:
+  br i1 %b, label %join, label %measure
+no:
+  br i1 %b, label %measure, label %join
+measure:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 1 to ptr))
+  br label %join
+join:
+  br i1 %a, label %left, label %right
+left:
+  br i1 %b, label %exit, label %inner
+right:
+  br i1 %b, label %inner, label %exit
+inner:
+  br i1 %c, label %read, label %exit
+read:
+  %value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  %code = zext i1 %value to i64
+  ret i64 %code
+exit:
+  ret i64 0",
+            guard_measurement("a", a),
+            guard_measurement("b", b),
+            guard_measurement("c", 1)
+        );
+        let ll = qir(&body, "", false, false);
+        let bypass = ll.replace("label %exit, label %inner", "label %inner, label %exit");
+        let bc = qir_ll_to_bc(&bypass).unwrap();
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, u64::from(a != b));
+            let count = 3 + usize::from(a != b);
+            assert_eq!((rt.reads, rt.decrements), (count, count));
+            assert_eq!(
+                qir_to_qis(&bc, level, test_target(level), None).unwrap_err(),
+                "Expected measurement handle"
+            );
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+fn correlated_reads_share_measurement_sites(#[case] inner_defined_at_join: bool) {
+    // With c defined before the diamonds, two IDs share a nearest guard.
+    // With c and d defined at the join, both guards expire at the same block.
+    let inner = if inner_defined_at_join {
+        format!(
+            "{}\n{}",
+            guard_measurement("c", 1),
+            guard_measurement("d", 1)
+        )
+    } else {
+        guard_measurement("c", 1)
+    };
+    let measure = "  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 1 to ptr))
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 2 to ptr))";
+    for (g, h, code) in [(1, 0, 1), (0, 1, 0), (0, 0, 0)] {
+        let body = format!(
+            "entry:
+{}
+{}
+{}
+  br i1 %g, label %mg, label %test_h
+test_h:
+  br i1 %h, label %mh, label %join
+mg:
+{measure}
+  br label %join
+mh:
+{measure}
+  br label %join
+join:
+{}
+  br i1 %g, label %cg, label %check_h
+check_h:
+  br i1 %h, label %ch, label %exit
+cg:
+  br i1 %c, label %read_g, label %exit
+ch:
+  br i1 %{}, label %read_h, label %exit
+read_g:
+  %x = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  %left = zext i1 %x to i64
+  ret i64 %left
+read_h:
+  %y = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 2 to ptr))
+  %right = zext i1 %y to i64
+  ret i64 %right
+exit:
+  ret i64 0",
+            guard_measurement("g", g),
+            guard_measurement("h", h),
+            if inner_defined_at_join { "" } else { &inner },
+            if inner_defined_at_join { &inner } else { "" },
+            if inner_defined_at_join { "d" } else { "c" }
+        );
+        let ll = qir(&body, "", false, false).replace(
+            "\"required_num_results\"=\"2\"",
+            "\"required_num_results\"=\"3\"",
+        );
+        let invalid = ll.replace("label %ch, label %exit", "label %exit, label %ch");
+        let bc = qir_ll_to_bc(&invalid).unwrap();
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, code);
+            let guards = 3 + usize::from(inner_defined_at_join);
+            let measured = usize::from(g != 0 || h != 0);
+            assert_eq!(
+                (rt.reads, rt.decrements),
+                (guards + measured, guards + 2 * measured)
+            );
+            assert_eq!(
+                qir_to_qis(&bc, level, test_target(level), None).unwrap_err(),
+                "Expected measurement handle"
+            );
+        }
+    }
+}
+
+#[test]
+fn independent_diamonds_do_not_exhaust_a_proven_guard() {
+    // Each extra condition has two uses. Enumerating all their combinations
+    // would exhaust the retry budget even though g alone proves the read safe.
+    let mut body = format!("entry:\n{}\n", guard_measurement("g", 1));
+    for i in 0..16 {
+        writeln!(
+            body,
+            "  %d{i} = icmp eq i64 {i}, 0\n  %other{i} = xor i1 %d{i}, true"
+        )
+        .unwrap();
+    }
+    body.push_str(
+        "  br i1 %g, label %measure, label %join
+measure:
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))
+  br label %join
+join:\n",
+    );
+    for i in 0..16 {
+        writeln!(
+            body,
+            "  br i1 %d{i}, label %left{i}, label %right{i}
+left{i}: br label %next{i}
+right{i}: br label %next{i}
+next{i}:"
+        )
+        .unwrap();
+    }
+    body.push_str(
+        "  br i1 %g, label %read, label %exit
+read:
+  %v = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  br label %exit
+exit:
+  ret i64 0",
+    );
+    let ll = qir(&body, "", false, false);
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!((rt.reads, rt.decrements), (2, 2));
+    }
+}
+
 #[test]
 fn nested_read_keeps_the_outer_measurement_guard() {
     for (outer, inner, code, reads, releases) in [(0, 1, 0, 2, 2), (1, 0, 0, 2, 3), (1, 1, 1, 3, 3)]

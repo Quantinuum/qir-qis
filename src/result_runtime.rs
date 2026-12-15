@@ -1817,36 +1817,76 @@ fn branch_guard<'ctx>(
 
 type Guard<'ctx> = (InstructionValue<'ctx>, bool);
 
-/// Keep separate paths for the nearest guard. For nested branches,
-/// intersect requirements on revisits instead of enumerating combinations.
+/// Intersect outer requirements first. If that loses information and exposes
+/// a path to entry, retry with the alternatives kept separate.
 fn has_unmeasured_path<'ctx>(
     entry: BasicBlock<'ctx>,
     incoming: &HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>>,
     sites: &[BasicBlock<'ctx>],
     uses: &HashSet<BasicBlock<'ctx>>,
 ) -> bool {
+    // Bound the extra search even when each diamond doubles the alternatives.
+    const REFINEMENT_BUDGET: usize = 65_536;
+    let mut merged = false;
+    let mut seen = HashMap::<_, Vec<Guard<'ctx>>>::new();
+    let reaches_entry = walk_unmeasured_paths(
+        entry,
+        incoming,
+        sites,
+        uses,
+        usize::MAX,
+        |block, guard, outer| {
+            match seen.entry((block, guard)) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(outer.clone());
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let common = slot.get_mut();
+                    let old_len = common.len();
+                    common.retain(|fact| outer.contains(fact));
+                    if common.len() == old_len {
+                        return false;
+                    }
+                    merged = true;
+                    outer.clone_from(common);
+                }
+            }
+            true
+        },
+    );
+    if !reaches_entry || !merged {
+        return reaches_entry;
+    }
+    drop(seen);
+    let mut alternatives = HashSet::new();
+    walk_unmeasured_paths(
+        entry,
+        incoming,
+        sites,
+        uses,
+        REFINEMENT_BUDGET,
+        |block, guard, outer| alternatives.insert((block, guard, outer.clone())),
+    )
+}
+
+fn walk_unmeasured_paths<'ctx>(
+    entry: BasicBlock<'ctx>,
+    incoming: &HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>>,
+    sites: &[BasicBlock<'ctx>],
+    uses: &HashSet<BasicBlock<'ctx>>,
+    mut budget: usize,
+    mut visit: impl FnMut(BasicBlock<'ctx>, Option<Guard<'ctx>>, &mut Vec<Guard<'ctx>>) -> bool,
+) -> bool {
     let mut work: Vec<_> = uses
         .iter()
         .map(|&block| (block, None, Vec::new()))
         .collect();
-    let mut seen = HashMap::<_, Vec<Guard<'ctx>>>::new();
     while let Some((block, guard, mut outer)) = work.pop() {
         if block == entry {
             return true;
         }
-        match seen.entry((block, guard)) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(outer.clone());
-            }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let common = slot.get_mut();
-                let old_len = common.len();
-                common.retain(|fact| outer.contains(fact));
-                if common.len() == old_len {
-                    continue;
-                }
-                outer.clone_from(common);
-            }
+        if !visit(block, guard, &mut outer) {
+            continue;
         }
         for &pred in incoming.get(&block).into_iter().flatten() {
             if sites
@@ -1855,7 +1895,18 @@ fn has_unmeasured_path<'ctx>(
             {
                 continue;
             }
+            // Charge the edge and its facts before copying them. If the retry
+            // runs out of work, retain the first walk's conservative rejection.
+            let Some(remaining) = budget.checked_sub(outer.len().saturating_add(1)) else {
+                return true;
+            };
+            budget = remaining;
             let edge = branch_guard(pred, block);
+            // Crossing a definition can reach a different loop iteration.
+            // Let a still-live edge replace an expired inner guard.
+            let before = guard
+                .filter(|(cond, _)| cond.get_parent() != Some(pred))
+                .or_else(|| edge.filter(|(cond, _)| cond.get_parent() != Some(pred)));
             let mut required = outer.clone();
             if let Some((condition, outcome)) = edge {
                 let opposite = (condition, !outcome);
@@ -1863,8 +1914,7 @@ fn has_unmeasured_path<'ctx>(
                     continue;
                 }
                 // A single-use condition cannot be tested again upstream.
-                if guard.is_some()
-                    && guard != edge
+                if before != edge
                     && condition
                         .get_first_use()
                         .and_then(inkwell::values::BasicValueUse::get_next_use)
@@ -1874,10 +1924,6 @@ fn has_unmeasured_path<'ctx>(
                     required.push((condition, outcome));
                 }
             }
-            // Crossing the definition backwards can reach a different loop iteration.
-            let before = guard
-                .or(edge)
-                .filter(|(cond, _)| cond.get_parent() != Some(pred));
             required.retain(|(cond, _)| cond.get_parent() != Some(pred));
             work.push((pred, before, required));
         }
