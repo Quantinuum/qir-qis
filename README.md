@@ -12,7 +12,7 @@ A compiler that validates and translates [QIR (Quantum Intermediate Representati
 - **Python & Rust API**: Use as a Rust library or Python package
 - **CLI Tool**: Command-line interface for quick compilation
 
-See [qtm-qir-reference.md](https://github.com/quantinuum/qir-qis/blob/main/qtm-qir-reference.md) for details on supported QIR features and their mapping to Quantinuum QIS.
+See the [Quantinuum QIR reference](https://github.com/quantinuum/qir-qis/blob/main/qtm-qir-reference.md) for supported QIR features, their mapping to Quantinuum QIS, and runtime requirements.
 
 ## Installation
 
@@ -104,12 +104,6 @@ To keep untrusted entry-point metadata from driving effectively unbounded
 compiler allocations, validation and translation accept at most 65,535
 statically declared qubits and 65,535 statically declared results. The Rust
 constants `MAX_STATIC_QUBITS` and `MAX_STATIC_RESULTS` expose these limits.
-
-When entry-only scalar static results need more than 256 invocation-local slots,
-the runtime must provide `heap_alloc` and `heap_free`. Straight-line programs
-that keep results in SSA need no slots, even above 256 declared results.
-See the [QIR reference](qtm-qir-reference.md#dynamic-allocation-and-arrays)
-for measurement and native call requirements.
 
 ## Platform Notes
 

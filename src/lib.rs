@@ -47,11 +47,12 @@ mod aux {
     use crate::{
         convert::{
             INIT_QARRAY_FN, add_print_call, build_result_global, checked_qubit_index,
-            convert_globals, create_reset_call, get_or_create_function, get_required_num_qubits,
-            get_required_num_qubits_strict, get_result_index, get_result_vars,
-            get_static_qubit_index, get_string_label, handle_tuple_or_array_output,
-            is_reserved_passthrough_name, parse_gep, record_classical_output, replace_rxy_call,
-            replace_rz_call, replace_rzz_call, resolve_output_tag,
+            convert_globals, create_reset_call, extract_label_from_tag, get_or_create_function,
+            get_required_num_qubits, get_required_num_qubits_strict, get_result_index,
+            get_result_vars, get_static_qubit_index, get_string_label,
+            is_reserved_passthrough_name, lower_tuple_or_array_output, parse_gep,
+            record_classical_output, replace_rxy_call, replace_rz_call, replace_rzz_call,
+            resolve_output_tag,
         },
         decode_llvm_bytes,
         result_runtime::{
@@ -154,15 +155,6 @@ mod aux {
         fn_type
             .get_return_type()
             .is_some_and(BasicTypeEnum::is_pointer_type)
-    }
-
-    /// Extract label from a full tag string without allocating.
-    /// Handles format "USER:RESULT:tag" by returning the last component if present,
-    /// otherwise returns the full tag.
-    fn extract_label_from_tag(full_tag: &str) -> &str {
-        full_tag
-            .rsplit_once(':')
-            .map_or(full_tag, |(_, label)| label)
     }
 
     pub fn validate_dynamic_rt_signature(
@@ -1303,7 +1295,7 @@ mod aux {
         qubit_array: Option<PointerValue<'ctx>>,
         qubit_array_type: Option<ArrayType<'ctx>>,
         capability_flags: CapabilityFlags,
-        global_mapping: *mut HashMap<String, inkwell::values::GlobalValue<'ctx>>,
+        global_mapping: *const HashMap<String, inkwell::values::GlobalValue<'ctx>>,
         local_result_slot: Option<PointerValue<'ctx>>,
         result_ssa: Option<*mut Vec<CachedResult<'ctx>>>,
     }
@@ -1324,7 +1316,7 @@ mod aux {
         original_calls: &[(FunctionValue<'ctx>, inkwell::values::InstructionValue<'ctx>)],
     ) -> Result<(), String> {
         let capability_flags = get_capability_flags(module);
-        let mut global_mapping = convert_globals(ctx, module)?;
+        let global_mapping = convert_globals(ctx, module)?;
 
         if global_mapping.is_empty() {
             log::warn!("No globals found in QIR module");
@@ -1394,29 +1386,29 @@ mod aux {
                     qubit_array,
                     qubit_array_type,
                     capability_flags,
-                    global_mapping: &raw mut global_mapping,
+                    global_mapping: &raw const global_mapping,
                     local_result_slot,
                     result_ssa: result_ssa.as_mut().map(std::ptr::from_mut),
                 };
-                process_call_instruction(args)?;
+                process_call_instruction(&args)?;
             }
         }
         Ok(())
     }
 
-    fn process_call_instruction(mut args: ProcessCallArgs<'_>) -> Result<(), String> {
+    fn process_call_instruction(args: &ProcessCallArgs<'_>) -> Result<(), String> {
         if let Some(error) = result_capability_error(&args.fn_name, args.capability_flags) {
             return Err(error);
         }
         let call = CallSiteValue::try_from(args.instr)
             .map_err(|()| "Instruction is not a call site".to_string())?;
         if let Some(f) = call.get_called_fn_value() {
-            let passthrough_calls = passthrough_calls_ref(&args);
+            let passthrough_calls = passthrough_calls_ref(args);
             let is_passthrough = passthrough_calls.contains(args.fn_name.as_str());
             let is_ir_defined = f.count_basic_blocks() > 0;
             match args.fn_name.as_str() {
                 name if name.starts_with("__quantum__qis__") => {
-                    if matches!(try_handle_qis_call(&args)?, BuiltinCallHandling::Handled) {
+                    if matches!(try_handle_qis_call(args)?, BuiltinCallHandling::Handled) {
                         return Ok(());
                     }
                     if is_ir_defined {
@@ -1426,7 +1418,7 @@ mod aux {
                         return Ok(());
                     }
                     if is_passthrough {
-                        return passthrough_external_call(&args);
+                        return passthrough_external_call(args);
                     }
                     if check_downstream_attribute(f, args.fn_name.as_str()) {
                         return Ok(());
@@ -1434,18 +1426,18 @@ mod aux {
                     return Err(format!("Unsupported QIR QIS function: {}", args.fn_name));
                 }
                 name if name.starts_with("__quantum__rt__") => {
-                    if matches!(try_handle_rt_call(&mut args)?, BuiltinCallHandling::Handled) {
+                    if matches!(try_handle_rt_call(args)?, BuiltinCallHandling::Handled) {
                         return Ok(());
                     }
                     if is_passthrough && !is_ir_defined {
-                        return passthrough_external_call(&args);
+                        return passthrough_external_call(args);
                     }
                     if check_downstream_attribute(f, args.fn_name.as_str()) {
                         return Ok(());
                     }
                     return Err(format!("Unsupported QIR RT function: {}", args.fn_name));
                 }
-                name if name.starts_with("___") => return handle_qtm_call(&args),
+                name if name.starts_with("___") => return handle_qtm_call(args),
                 _ => {}
             }
 
@@ -1464,7 +1456,7 @@ mod aux {
             }
 
             if is_passthrough {
-                return passthrough_external_call(&args);
+                return passthrough_external_call(args);
             }
 
             if check_downstream_attribute(f, args.fn_name.as_str()) {
@@ -1477,18 +1469,18 @@ mod aux {
 
         match args.fn_name.as_str() {
             name if name.starts_with("__quantum__qis__") => {
-                if matches!(try_handle_qis_call(&args)?, BuiltinCallHandling::Handled) {
+                if matches!(try_handle_qis_call(args)?, BuiltinCallHandling::Handled) {
                     return Ok(());
                 }
                 Err(format!("Unsupported QIR QIS function: {}", args.fn_name))
             }
             name if name.starts_with("__quantum__rt__") => {
-                if matches!(try_handle_rt_call(&mut args)?, BuiltinCallHandling::Handled) {
+                if matches!(try_handle_rt_call(args)?, BuiltinCallHandling::Handled) {
                     return Ok(());
                 }
                 Err(format!("Unsupported QIR RT function: {}", args.fn_name))
             }
-            name if name.starts_with("___") => handle_qtm_call(&args),
+            name if name.starts_with("___") => handle_qtm_call(args),
             _ => {
                 log::error!("Unsupported function: {}", args.fn_name);
                 Err(format!("Unsupported function: {}", args.fn_name))
@@ -1603,7 +1595,7 @@ mod aux {
         }
     }
 
-    fn try_handle_rt_call(args: &mut ProcessCallArgs<'_>) -> Result<BuiltinCallHandling, String> {
+    fn try_handle_rt_call(args: &ProcessCallArgs<'_>) -> Result<BuiltinCallHandling, String> {
         match args.fn_name.as_str() {
             "__quantum__rt__initialize" => {
                 args.instr.erase_from_basic_block();
@@ -1650,11 +1642,11 @@ mod aux {
                 Ok(BuiltinCallHandling::Handled)
             }
             "__quantum__rt__tuple_record_output" | "__quantum__rt__array_record_output" => {
-                handle_tuple_or_array_output(
+                lower_tuple_or_array_output(
                     args.ctx,
                     module_ref(args),
                     args.instr,
-                    unsafe { &mut *args.global_mapping },
+                    global_mapping_ref(args),
                     args.fn_name.as_str(),
                 )?;
                 Ok(BuiltinCallHandling::Handled)
@@ -1758,6 +1750,13 @@ mod aux {
         // SAFETY: `args.module` points to the borrowed module passed into
         // `process_original_calls`, which outlives all handler calls.
         unsafe { &*args.module }
+    }
+
+    const fn global_mapping_ref<'a, 'ctx>(
+        args: &'a ProcessCallArgs<'ctx>,
+    ) -> &'a HashMap<String, inkwell::values::GlobalValue<'ctx>> {
+        // SAFETY: process_original_calls owns the immutable mapping for all handler calls.
+        unsafe { &*args.global_mapping }
     }
 
     const fn passthrough_calls_ref<'a>(args: &'a ProcessCallArgs<'_>) -> &'a BTreeSet<String> {
@@ -2549,9 +2548,7 @@ mod aux {
         )
     }
 
-    fn lower_dynamic_result_array_record_output(
-        args: &mut ProcessCallArgs<'_>,
-    ) -> Result<(), String> {
+    fn lower_dynamic_result_array_record_output(args: &ProcessCallArgs<'_>) -> Result<(), String> {
         let builder = args.ctx.create_builder();
         builder.position_before(&args.instr);
         let call_args: Vec<BasicValueEnum> = extract_operands(&args.instr)?;
@@ -2939,12 +2936,11 @@ mod aux {
         Ok(())
     }
 
-    fn handle_read_result_call<'ctx>(args: &ProcessCallArgs<'ctx>) -> Result<(), String> {
+    fn handle_read_result_call(args: &ProcessCallArgs<'_>) -> Result<(), String> {
         let ProcessCallArgs {
             ctx,
             instr,
             capability_flags,
-            global_mapping,
             local_result_slot,
             result_ssa,
             ..
@@ -2952,9 +2948,7 @@ mod aux {
         let module = module_ref(args);
         let instr = &instr;
         let fn_name = args.fn_name.as_str();
-        let global_mapping = unsafe {
-            &mut *global_mapping.cast::<HashMap<String, inkwell::values::GlobalValue<'ctx>>>()
-        };
+        let global_mapping = global_mapping_ref(args);
         let result_ssa = result_ssa.map(|cache| unsafe { (&mut *cache).as_mut_slice() });
         let call_args: Vec<BasicValueEnum> = extract_operands(instr)?;
         let result_ptr = call_args[0].into_pointer_value();
@@ -3017,15 +3011,15 @@ mod aux {
         Ok(result_idx_usize)
     }
 
-    fn handle_classical_record_output(args: &mut ProcessCallArgs<'_>) -> Result<(), String> {
+    fn handle_classical_record_output(args: &ProcessCallArgs<'_>) -> Result<(), String> {
         let ProcessCallArgs {
             ctx,
             instr,
             fn_name,
             ..
         } = args;
-        let module = unsafe { &*args.module };
-        let global_mapping = unsafe { &mut *args.global_mapping };
+        let module = module_ref(args);
+        let global_mapping = global_mapping_ref(args);
         let call_args: Vec<BasicValueEnum> = extract_operands(instr)?;
         let (print_func_name, value, type_tag) = match fn_name.as_str() {
             "__quantum__rt__bool_record_output" => (

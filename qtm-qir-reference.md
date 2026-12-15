@@ -215,13 +215,9 @@ Result-array output supports static and dynamically allocated results. Dynamic r
 Support boundary:
 
 - Only fixed-size classical array buffers are supported; pointer-returning helpers remain unsupported.
-- Dynamic results require downstream `heap_alloc(i64) -> ptr` (null on allocation failure) and `heap_free(ptr) -> void`. Entry-only scalar static results also use these symbols when lowering needs more than 256 invocation-local slots. Input QIR cannot declare or define these reserved symbols.
+- Dynamic results and static result tables with more than 256 invocation-local slots require `heap_alloc(i64) -> ptr` (null on failure) and `heap_free(ptr) -> void`. Input QIR cannot declare or define these runtime symbols.
 - Loaded or selected static result IDs are supported with result arrays or result operations in helpers; entry-only scalar programs require constant IDs. Null-tag scalar output uses `result_<ID>` for constant static IDs, `result_static` for computed static IDs, or `result_dynamic` for dynamic results.
-- Entry-only scalar static results must be measured on every control-flow path to a read or scalar output. Translation returns `Expected measurement handle` if a path reaches that operation before the measurement.
-- Entry-only scalar static results use invocation-local slots when they cannot use the straight-line SSA path. Examples include branches, overwriting an unread measurement, and returning with an unread measurement.
-- Static-result cleanup precedes an entry-point `musttail` call when the callee cannot reach a result operation. Translation rejects the transfer if the callee can still use static results.
-- LLVM `invoke` and `callbr` are unsupported.
-- Explicitly allow-listed native calls reachable before invocation-local static result cleanup must declare `nounwind` on each call or on the callee. Calls reached only after an entry-point `musttail` transfer can omit it. Calls tagged `wasm` or `cudaq-fnid` are lowered by downstream adapters and can omit it as well. The downstream ABI requires these callees and adapters to return control normally if the host continues execution. They must never unwind across the entry or bypass its cleanup with a nonlocal exit such as `longjmp`.
+- For entry-only scalar static results, every path to a read or output must first measure that result.
 - Result tags must resolve to private/internal constant `[N x i8]` global strings through zero-offset views. Label limits are 243 UTF-8 bytes for scalar results and 237 for result arrays.
 - `__quantum__rt__result_array_record_output` currently requires an array length that fits in `i32` for the downstream `print_bool_arr(...)` ABI.
 

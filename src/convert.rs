@@ -1588,6 +1588,13 @@ pub(crate) fn native_qir_to_qis_call<'a>(
     Ok(())
 }
 
+/// Borrow the last component of a tag such as `USER:RESULT:label`.
+pub(crate) fn extract_label_from_tag(full_tag: &str) -> &str {
+    full_tag
+        .rsplit_once(':')
+        .map_or(full_tag, |(_, label)| label)
+}
+
 /// Handles the output of a tuple or array by creating a new global variable
 /// and recording the output. The original mapping stays available to scalar
 /// results that reuse the same input tag.
@@ -1599,6 +1606,16 @@ pub fn handle_tuple_or_array_output<'a, S: BuildHasher>(
     module: &Module<'a>,
     instr: InstructionValue,
     global_mapping: &mut HashMap<String, GlobalValue<'a>, S>,
+    fn_name: &str,
+) -> Result<(), String> {
+    lower_tuple_or_array_output(ctx, module, instr, global_mapping, fn_name)
+}
+
+pub(crate) fn lower_tuple_or_array_output<'a, S: BuildHasher>(
+    ctx: &'a Context,
+    module: &Module<'a>,
+    instr: InstructionValue,
+    global_mapping: &HashMap<String, GlobalValue<'a>, S>,
     fn_name: &str,
 ) -> Result<(), String> {
     let args: Vec<BasicValueEnum> = (0..instr.get_num_operands())
@@ -1628,14 +1645,9 @@ pub fn handle_tuple_or_array_output<'a, S: BuildHasher>(
     } else {
         return Err(format!("Output global `{old_name}` not found in mapping"));
     };
-    // Parse the label from the global string (format: USER:RESULT:tag)
-    let old_label = full_tag
-        .rsplit_once(':')
-        .map_or_else(|| full_tag.clone(), |(_, label)| label.to_string());
-
     let (new_const, new_name) = build_result_global(
         ctx,
-        &old_label,
+        extract_label_from_tag(&full_tag),
         &old_name,
         if fn_name == "__quantum__rt__array_record_output" {
             "QIRARRAY"
