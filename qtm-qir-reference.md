@@ -187,9 +187,11 @@ declare void @__quantum__rt__double_record_output(double, i8*)
 
 ### Static Results
 
-Entry-only scalar programs require constant result IDs. Loaded or selected result IDs are supported with result arrays or result operations in helpers.
+Static result IDs must be in `[0, required_num_results)`. Encode them as `inttoptr (i64 N to ptr)` or use `null` for zero.
 
-Each scalar static result used exclusively in the entry point must be measured on every path leading to a read or output.
+With `arrays=true`, static result IDs may be loaded from arrays, extracted from aggregates, or selected using `select` or `phi`. Pass the result ID itself, not the address of the array element. Helpers may receive static result IDs without enabling arrays.
+
+Measure each result on every control-flow path leading to a read or output.
 
 ### Dynamic Allocation and Arrays
 
@@ -221,7 +223,7 @@ Result-array output supports static and dynamically allocated results. Dynamic r
 Support boundary:
 
 - Only fixed-size classical array buffers are supported; pointer-returning helpers remain unsupported.
-- Dynamic results require downstream `heap_alloc(i64) -> ptr` (null on allocation failure) and `heap_free(ptr) -> void`. Input QIR cannot declare or define these reserved symbols.
+- Dynamic results and entries requiring more than 256 invocation-local result slots require downstream `heap_alloc(i64) -> ptr` (null on allocation failure) and `heap_free(ptr) -> void`. Input QIR cannot declare or define these reserved symbols.
 - Null-tag scalar output uses `result_<ID>` for constant static IDs, `result_static` for computed static IDs, or `result_dynamic` for dynamic results.
 - Result tags must resolve to private/internal constant `[N x i8]` global strings through zero-offset views. Label limits are 243 UTF-8 bytes for scalar results and 237 for result arrays.
 - `__quantum__rt__result_array_record_output` currently requires an array length that fits in `i32` for the downstream `print_bool_arr(...)` ABI.

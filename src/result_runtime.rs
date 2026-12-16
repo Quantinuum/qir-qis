@@ -50,7 +50,7 @@ pub enum ResultOp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ScalarAccess {
+pub enum ScalarAccess {
     Measure,
     Read,
 }
@@ -125,7 +125,7 @@ impl ResultOp {
         Some(format!("{name} requires {requirement}"))
     }
 
-    const fn scalar_access(self) -> Option<(ScalarAccess, u32)> {
+    pub(crate) const fn scalar_access(self) -> Option<(ScalarAccess, u32)> {
         match self {
             Self::Read | Self::Output => Some((ScalarAccess::Read, 0)),
             Self::Measure | Self::MeasureAlias | Self::MeasureReset => {
@@ -474,7 +474,7 @@ pub fn validate_result_calls(ctx: &Context, module: &Module<'_>) -> ResultValida
         }
     };
     let computed_ids =
-        allows_computed_static_result_ids(module, entry, flags.dynamic_result_management);
+        required.is_some() && (flags.arrays || uses_shared_result_table(module, entry));
     for function in module.get_functions() {
         for block in function.get_basic_blocks() {
             for instruction in block.get_instructions() {
@@ -554,6 +554,29 @@ pub fn validate_result_calls(ctx: &Context, module: &Module<'_>) -> ResultValida
     checks
 }
 
+/// Check direct operands only. IDs carried through memory or control flow
+/// still need a checked lookup at runtime.
+fn allows_computed_result_operand(result: PointerValue<'_>) -> bool {
+    let Some(instruction) = result.as_instruction_value() else {
+        // Helper parameters can carry IDs, but an undecodable constant cannot.
+        return !result.is_const();
+    };
+    let opcode = instruction.get_opcode();
+    if opcode == InstructionOpcode::IntToPtr {
+        let Some(inkwell::values::BasicValueEnum::IntValue(value)) = instruction
+            .get_operand(0)
+            .and_then(inkwell::values::Operand::value)
+        else {
+            return false;
+        };
+        return value.get_type().get_bit_width() <= 64 && !value.is_const();
+    }
+    !matches!(
+        opcode,
+        InstructionOpcode::Alloca | InstructionOpcode::GetElementPtr
+    )
+}
+
 fn validate_result_operands(
     ctx: &Context,
     instruction: InstructionValue<'_>,
@@ -575,7 +598,11 @@ fn validate_result_operands(
             Err(_) if count == 0 => {
                 return Err("Scalar result operations require at least one static result".into());
             }
-            Err(_) if computed_ids => {}
+            Err(error) if computed_ids => {
+                if !allows_computed_result_operand(result) {
+                    return Err(format!("Invalid static result ID for `{name}`: {error}"));
+                }
+            }
             Err(error) => {
                 return Err(format!(
                     "Failed to inspect result operand for `{name}`: {error}"
@@ -1384,15 +1411,7 @@ pub fn validate_translation_input(ctx: &Context, module: &Module<'_>) -> Result<
     }
 }
 
-// Keep computed-ID admission independent of the scalar fast-path decision.
-fn allows_computed_static_result_ids(
-    module: &Module<'_>,
-    entry: FunctionValue<'_>,
-    dynamic: bool,
-) -> bool {
-    if dynamic {
-        return false;
-    }
+fn uses_shared_result_table(module: &Module<'_>, entry: FunctionValue<'_>) -> bool {
     if module
         .get_function("__quantum__rt__result_array_record_output")
         .is_some_and(|output| {
@@ -1433,32 +1452,38 @@ pub fn helpers_use_results(module: &Module<'_>, entry: FunctionValue<'_>) -> boo
         })
 }
 
-fn entry_scalar_result_calls(block: BasicBlock<'_>) -> Result<Vec<(ScalarAccess, u64)>, String> {
+/// A computed result can name any declared ID, so compact indexing is unavailable.
+fn entry_literal_result_calls(
+    block: BasicBlock<'_>,
+) -> Result<Option<Vec<(ScalarAccess, u64)>>, String> {
     use inkwell::values::{BasicValueEnum, Operand};
 
-    block
-        .get_instructions()
-        .filter_map(|instruction| {
-            let call = CallSiteValue::try_from(instruction).ok()?;
-            let callee = call.get_called_fn_value()?;
-            let name = callee.get_name();
-            let op = name.to_str().ok().and_then(ResultOp::from_name)?;
-            let (access, index) = op.scalar_access()?;
-            Some(
-                instruction
-                    .get_operand(index)
-                    .and_then(Operand::value)
-                    .ok_or_else(|| "Missing result operand".into())
-                    .and_then(|value| {
-                        let BasicValueEnum::PointerValue(pointer) = value else {
-                            return Err("Result operand must be a pointer".into());
-                        };
-                        crate::convert::get_result_index(pointer)
-                    })
-                    .map(|id| (access, id)),
-            )
-        })
-        .collect()
+    let mut calls = Vec::new();
+    for instruction in block.get_instructions() {
+        let Some(callee) = CallSiteValue::try_from(instruction)
+            .ok()
+            .and_then(CallSiteValue::get_called_fn_value)
+        else {
+            continue;
+        };
+        let name = callee.get_name();
+        let Some(op) = name.to_str().ok().and_then(ResultOp::from_name) else {
+            continue;
+        };
+        let Some((access, index)) = op.scalar_access() else {
+            continue;
+        };
+        let Some(BasicValueEnum::PointerValue(pointer)) =
+            instruction.get_operand(index).and_then(Operand::value)
+        else {
+            return Err("Missing result pointer operand".into());
+        };
+        let Ok(id) = crate::convert::get_result_index(pointer) else {
+            return Ok(None);
+        };
+        calls.push((access, id));
+    }
+    Ok(Some(calls))
 }
 
 type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<(ScalarAccess, u64)>)>;
@@ -1479,6 +1504,20 @@ fn result_cfg_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlo
             }
         })
     })
+}
+fn entry_literal_result_blocks(
+    entry: FunctionValue<'_>,
+) -> Result<Option<ScalarCallsByBlock<'_>>, String> {
+    let mut blocks = HashMap::new();
+    for block in entry.get_basic_blocks() {
+        let Some(calls) = entry_literal_result_calls(block)? else {
+            return Ok(None);
+        };
+        if !calls.is_empty() {
+            blocks.insert(block, (blocks.len(), calls));
+        }
+    }
+    Ok(Some(blocks))
 }
 
 fn literal_successor(term: InstructionValue<'_>) -> Option<usize> {
@@ -1546,7 +1585,7 @@ pub fn remove_unreachable_scalar_result_calls(
     if !flags.dynamic_result_management
         && let Some(first) = entry.get_first_basic_block()
         && first.get_next_basic_block().is_some()
-        && !allows_computed_static_result_ids(module, entry, false)
+        && !uses_shared_result_table(module, entry)
     {
         let reachable = reachable_predecessors(first, result_cfg_successors);
         for block in entry.get_basic_blocks() {
@@ -2169,10 +2208,15 @@ fn entry_result_lowering<'ctx>(
     EntryResultLowering::ValidateSlots
 }
 
+enum LocalResultIndex {
+    Compact(Vec<u64>),
+    Declared,
+}
+
 pub struct LocalResultSlots<'ctx> {
     table: PointerValue<'ctx>,
     ty: inkwell::types::ArrayType<'ctx>,
-    ids: Vec<u64>,
+    index: LocalResultIndex,
 }
 
 // At most 4 KiB of result slots on the supported 64-bit targets.
@@ -2233,12 +2277,18 @@ impl<'ctx> LocalResultSlots<'ctx> {
     pub fn slot(
         &self,
         ctx: &'ctx Context,
+        module: &Module<'ctx>,
         builder: &Builder<'ctx>,
         result: PointerValue<'ctx>,
+        access: ScalarAccess,
     ) -> Result<PointerValue<'ctx>, String> {
+        let LocalResultIndex::Compact(ids) = &self.index else {
+            let lookup =
+                ensure_static_result_lookup(ctx, module, self.ty, StaticLookup::Local(access))?;
+            return checked_slot_call(builder, lookup, &[result.into(), self.table.into()]);
+        };
         let id = crate::convert::get_result_index(result)?;
-        let index = self
-            .ids
+        let index = ids
             .binary_search(&id)
             .map_err(|_insertion_index| "Missing local result slot")?;
         let index = u64::try_from(index).map_err(|e| e.to_string())?;
@@ -2271,16 +2321,9 @@ pub fn initialize_static_results<'ctx>(
         return Ok(None);
     }
     let mut count = u32::try_from(get_required_num_results(entry)?).map_err(|e| e.to_string())?;
-    let local_ids = if allows_computed_static_result_ids(module, entry, false) {
+    let local_index = if uses_shared_result_table(module, entry) {
         None
-    } else {
-        let mut blocks = HashMap::new();
-        for block in entry.get_basic_blocks() {
-            let calls = entry_scalar_result_calls(block)?;
-            if !calls.is_empty() {
-                blocks.insert(block, (blocks.len(), calls));
-            }
-        }
+    } else if let Some(blocks) = entry_literal_result_blocks(entry)? {
         match entry_result_lowering(entry, &blocks) {
             EntryResultLowering::Ssa(order) => {
                 if let Some(order) = order
@@ -2316,13 +2359,15 @@ pub fn initialize_static_results<'ctx>(
         ids.sort_unstable();
         ids.dedup();
         count = u32::try_from(ids.len()).map_err(|e| e.to_string())?;
-        Some(ids)
+        Some(LocalResultIndex::Compact(ids))
+    } else {
+        Some(LocalResultIndex::Declared)
     };
     let ty = get_dynamic_result_slot_type(ctx).array_type(count);
     let size = ty
         .size_of()
         .ok_or("Static result table must have a sized LLVM type")?;
-    let heap_backed = local_ids.is_some() && count > STACK_RESULT_SLOTS;
+    let heap_backed = local_index.is_some() && count > STACK_RESULT_SLOTS;
     let b = ctx.create_builder();
     let ptr = ctx.ptr_type(AddressSpace::default());
     let first = entry
@@ -2333,7 +2378,7 @@ pub fn initialize_static_results<'ctx>(
                 .find(|instruction| instruction.get_opcode() != InstructionOpcode::Phi)
         })
         .ok_or("Missing non-PHI entry instruction")?;
-    let table = if local_ids.is_some() {
+    let table = if local_index.is_some() {
         b.position_before(&first);
         if heap_backed {
             allocate_local_result_table(ctx, module, &b, size)?
@@ -2352,7 +2397,7 @@ pub fn initialize_static_results<'ctx>(
     if count == 0 {
         return Ok(None);
     }
-    let initialize = local_ids.is_none().then(|| {
+    let initialize = local_index.is_none().then(|| {
         module.add_function(
             "qir_qis.init_static_results",
             ctx.void_type().fn_type(&[], false),
@@ -2375,7 +2420,7 @@ pub fn initialize_static_results<'ctx>(
     // Shared storage for result arrays and helper operations keeps their ABI.
     let cleanup = module.add_function(
         "qir_qis.clear_static_results",
-        if local_ids.is_some() {
+        if local_index.is_some() {
             ctx.void_type().fn_type(&[ptr.into()], false)
         } else {
             ctx.void_type().fn_type(&[], false)
@@ -2411,9 +2456,9 @@ pub fn initialize_static_results<'ctx>(
             .map_err(|e| e.to_string())?;
     }
     b.build_return(None).map_err(|e| e.to_string())?;
-    let cleanup_arg = local_ids.as_ref().map(|_| table.into());
+    let cleanup_arg = local_index.as_ref().map(|_| table.into());
     insert_static_result_cleanup(module, entry, &b, cleanup, cleanup_arg.as_slice())?;
-    Ok(local_ids.map(|ids| LocalResultSlots { table, ty, ids }))
+    Ok(local_index.map(|index| LocalResultSlots { table, ty, index }))
 }
 
 fn insert_static_result_cleanup<'ctx>(
@@ -2503,12 +2548,26 @@ pub fn result_slot_pointer<'ctx>(
     builder: &Builder<'ctx>,
     result: PointerValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    if module.get_global(STATIC_RESULTS).is_none() {
+    let Some(table) = module.get_global(STATIC_RESULTS) else {
         return Ok(result);
-    }
-    let lookup = ensure_static_result_lookup(ctx, module);
+    };
+    let ty = table.get_value_type().into_array_type();
+    let lookup = ensure_static_result_lookup(
+        ctx,
+        module,
+        ty,
+        StaticLookup::Shared(table.as_pointer_value()),
+    )?;
+    checked_slot_call(builder, lookup, &[result.into()])
+}
+
+fn checked_slot_call<'ctx>(
+    builder: &Builder<'ctx>,
+    lookup: FunctionValue<'ctx>,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<PointerValue<'ctx>, String> {
     Ok(builder
-        .build_call(lookup, &[result.into()], "result_slot")
+        .build_call(lookup, args, "result_slot")
         .map_err(|e| e.to_string())?
         .try_as_basic_value()
         .basic()
@@ -2516,34 +2575,72 @@ pub fn result_slot_pointer<'ctx>(
         .into_pointer_value())
 }
 
+#[derive(Clone, Copy)]
+enum StaticLookup<'ctx> {
+    Shared(PointerValue<'ctx>),
+    Local(ScalarAccess),
+}
+
+fn freeze_result_id<'ctx>(
+    b: &Builder<'ctx>,
+    id: inkwell::values::IntValue<'ctx>,
+) -> inkwell::values::IntValue<'ctx> {
+    // An undef ID must resolve identically for the bounds check and the GEP.
+    // SAFETY: the builder is positioned in the lookup entry and id is an i64.
+    unsafe {
+        inkwell::values::IntValue::new(llvm_sys::core::LLVMBuildFreeze(
+            b.as_mut_ptr(),
+            id.as_value_ref(),
+            c"checked_id".as_ptr(),
+        ))
+    }
+}
+
 fn ensure_static_result_lookup<'ctx>(
     ctx: &'ctx Context,
     module: &Module<'ctx>,
-) -> FunctionValue<'ctx> {
-    if let Some(f) = module.get_function("qir_qis.static_result_slot") {
-        return f;
-    }
-    let table = module
-        .get_global(STATIC_RESULTS)
-        .expect("static result table");
-    let ty = table.get_value_type().into_array_type();
+    ty: inkwell::types::ArrayType<'ctx>,
+    lookup: StaticLookup<'ctx>,
+) -> Result<FunctionValue<'ctx>, String> {
     let ptr = ctx.ptr_type(AddressSpace::default());
-    let f = module.add_function(
-        "qir_qis.static_result_slot",
-        ptr.fn_type(&[ptr.into()], false),
-        Some(Linkage::Private),
-    );
+    let (name, signature) = match lookup {
+        StaticLookup::Shared(_) => (
+            "qir_qis.static_result_slot",
+            ptr.fn_type(&[ptr.into()], false),
+        ),
+        StaticLookup::Local(access) => {
+            let name = match access {
+                ScalarAccess::Measure => "qir_qis.local_static_result_slot",
+                ScalarAccess::Read => "qir_qis.measured_static_result_slot",
+            };
+            (name, ptr.fn_type(&[ptr.into(), ptr.into()], false))
+        }
+    };
+    if let Some(f) = module.get_function(name) {
+        return Ok(f);
+    }
+    let f = module.add_function(name, signature, Some(Linkage::Private));
+    let table = match lookup {
+        StaticLookup::Shared(table) => table,
+        StaticLookup::Local(_) => f
+            .get_nth_param(1)
+            .ok_or("Missing local result table")?
+            .into_pointer_value(),
+    };
     let b = ctx.create_builder();
     b.position_at_end(ctx.append_basic_block(f, "entry"));
     let valid = ctx.append_basic_block(f, "valid");
     let invalid = ctx.append_basic_block(f, "invalid");
     let id = b
         .build_ptr_to_int(
-            f.get_first_param().expect("result ID").into_pointer_value(),
+            f.get_first_param()
+                .ok_or("Missing result ID")?
+                .into_pointer_value(),
             ctx.i64_type(),
             "id",
         )
-        .expect("decode ID");
+        .map_err(|e| e.to_string())?;
+    let id = freeze_result_id(&b, id);
     let in_range = b
         .build_int_compare(
             IntPredicate::ULT,
@@ -2551,9 +2648,9 @@ fn ensure_static_result_lookup<'ctx>(
             ctx.i64_type().const_int(u64::from(ty.len()), false),
             "in_range",
         )
-        .expect("bounds check");
+        .map_err(|e| e.to_string())?;
     b.build_conditional_branch(in_range, valid, invalid)
-        .expect("checked lookup");
+        .map_err(|e| e.to_string())?;
     b.position_at_end(invalid);
     build_panic_with_message(
         ctx,
@@ -2561,20 +2658,40 @@ fn ensure_static_result_lookup<'ctx>(
         &b,
         "qir_qis.static_result_bounds_error",
         "Static result index out of bounds.",
-    )
-    .expect("bounds panic message");
+    )?;
     b.position_at_end(valid);
-    let slot = unsafe {
-        b.build_gep(
-            ty,
-            table.as_pointer_value(),
-            &[ctx.i64_type().const_zero(), id],
-            "slot",
-        )
+    let slot = unsafe { b.build_gep(ty, table, &[ctx.i64_type().const_zero(), id], "slot") }
+        .map_err(|e| e.to_string())?;
+    if matches!(lookup, StaticLookup::Local(ScalarAccess::Read)) {
+        // With a computed ID, only the runtime slot identifies which measurement a read needs.
+        let state = b
+            .build_load(ctx.i8_type(), slot, "state")
+            .map_err(|e| e.to_string())?
+            .into_int_value();
+        let empty = b
+            .build_int_compare(
+                IntPredicate::EQ,
+                state,
+                ctx.i8_type().const_zero(),
+                "unmeasured",
+            )
+            .map_err(|e| e.to_string())?;
+        let missing = ctx.append_basic_block(f, "missing_measurement");
+        let measured = ctx.append_basic_block(f, "measured");
+        b.build_conditional_branch(empty, missing, measured)
+            .map_err(|e| e.to_string())?;
+        b.position_at_end(missing);
+        build_panic_with_message(
+            ctx,
+            module,
+            &b,
+            "qir_qis.missing_measurement",
+            "Expected measurement handle",
+        )?;
+        b.position_at_end(measured);
     }
-    .expect("static slot pointer");
-    b.build_return(Some(&slot)).expect("return static slot");
-    f
+    b.build_return(Some(&slot)).map_err(|e| e.to_string())?;
+    Ok(f)
 }
 
 pub fn result_read_function<'ctx>(
