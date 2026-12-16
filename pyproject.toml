@@ -97,7 +97,7 @@ repair-wheel-command = [
 PATH = '$HOME/.cargo/bin:/host${HUGRENV_PATH}/bin:$PATH'
 LLVM_SYS_211_PREFIX = '/host${HUGRENV_PATH}'
 LLVM_CONFIG_PATH = '/host${HUGRENV_PATH}/bin/llvm-config'
-LD_LIBRARY_PATH = '/host${HUGRENV_PATH}/lib:/host${HUGRENV_PATH}/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}'
+LD_LIBRARY_PATH = '/host${HUGRENV_PATH}/lib:/host${HUGRENV_PATH}/lib64'
 LLVM_SYS_211_NO_CLEAN_CFLAGS = '1'
 
 

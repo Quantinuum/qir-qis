@@ -6,6 +6,12 @@ on:
       - main
     tags:
       - '*'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/workflows/wheels-release.yml
+      - pyproject.toml
   workflow_dispatch:
     inputs:
       release_tag:
