@@ -43,7 +43,6 @@ pyo3 = { version = "0.30", features = [
 pyo3-stub-gen = { version = "0.23", optional = true, features = [
     "infer_signature",
 ], default-features = false }
-rstest = "0.29"
 wasmparser = { version = "0.264", optional = true }
 
 [features]
@@ -114,6 +113,7 @@ wildcard_enum_match_arm = "deny"
 criterion = "0.8"
 insta = { version = "1", features = ["filters"] }
 proptest = "1"
+rstest = "0.29"
 tempfile = "3"
 wasm-encoder = "0.264"
 
