@@ -2170,9 +2170,23 @@ fn all_result_calls_are_adjacent_pairs(blocks: &ScalarCallsByBlock<'_>) -> bool 
     })
 }
 
+fn entry_result_lowering<'ctx>(
+    entry: FunctionValue<'ctx>,
+    blocks: &ScalarCallsByBlock<'ctx>,
+) -> EntryResultLowering<'ctx> {
+    let lowering = straight_line_result_lowering(entry, blocks);
+    if matches!(lowering, EntryResultLowering::ValidateSlots)
+        && all_result_calls_are_adjacent_pairs(blocks)
+    {
+        EntryResultLowering::Ssa(None)
+    } else {
+        lowering
+    }
+}
+
 /// A complete straight-line scan proves measurement availability even when
 /// pending futures require slots. SSA lowering follows this execution order.
-fn entry_result_lowering<'ctx>(
+fn straight_line_result_lowering<'ctx>(
     entry: FunctionValue<'ctx>,
     blocks: &ScalarCallsByBlock<'ctx>,
 ) -> EntryResultLowering<'ctx> {
@@ -2372,9 +2386,6 @@ pub fn initialize_static_results<'ctx>(
             }
             EntryResultLowering::Slots => {}
             EntryResultLowering::ValidateSlots => {
-                if all_result_calls_are_adjacent_pairs(&blocks) {
-                    return Ok(None);
-                }
                 validate_entry_result_measurements(entry, &blocks)?;
             }
         }

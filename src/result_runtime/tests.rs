@@ -19,6 +19,7 @@ use inkwell::{
     memory_buffer::MemoryBuffer,
     module::Module,
     targets::{InitializationConfig, Target},
+    values::BasicValue,
 };
 use std::{
     alloc::{Layout, alloc, dealloc},
@@ -1300,14 +1301,14 @@ done:
     }
 }
 
-fn assert_entry_result_slots(ll: &str, uses_slots: bool) {
+fn entry_uses_result_slots(ll: &str) -> bool {
     let bc = qir_ll_to_bc(ll).unwrap();
     let output = qir_to_qis(&bc, 0, "native", None).unwrap();
     let ctx = Context::create();
     let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "entry_result_slots");
     let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
     assert!(module.get_global(super::STATIC_RESULTS).is_none());
-    let sets_pending = module
+    module
         .get_function("___user_qir_entry")
         .unwrap()
         .get_basic_blocks()
@@ -1315,8 +1316,7 @@ fn assert_entry_result_slots(ll: &str, uses_slots: bool) {
         .flat_map(inkwell::basic_block::BasicBlock::get_instructions)
         .filter_map(|i| inkwell::values::CallSiteValue::try_from(i).ok())
         .filter_map(inkwell::values::CallSiteValue::get_called_fn_value)
-        .any(|callee| callee.get_name().to_bytes() == b"qir_qis.result_set_pending");
-    assert_eq!(sets_pending, uses_slots, "unexpected slot use at -O0");
+        .any(|callee| callee.get_name().to_bytes() == b"qir_qis.result_set_pending")
 }
 
 #[test]
@@ -1342,7 +1342,11 @@ output:
         assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 1, 0));
     }
     for (ll, uses_slots) in [(ll, false), (unread_static_measurements(1, false), true)] {
-        assert_entry_result_slots(&ll, uses_slots);
+        assert_eq!(
+            entry_uses_result_slots(&ll),
+            uses_slots,
+            "unexpected slot use at -O0"
+        );
     }
 }
 
@@ -2783,7 +2787,7 @@ measure:
             &format!(r#""required_num_results"="{count}""#),
         );
 
-        assert_entry_result_slots(&ll, false);
+        assert!(!entry_uses_result_slots(&ll));
         for level in [0, 2] {
             let rt = execute(&ll, level, None, 0);
             let calls = if take_branch { count } else { 1 };
@@ -2822,7 +2826,7 @@ join:
             false,
         );
 
-        assert_entry_result_slots(&ll, true);
+        assert!(entry_uses_result_slots(&ll));
         for level in [0, 2] {
             let rt = execute(&ll, level, None, u64::from(take_then));
             assert_eq!((rt.reads, rt.decrements), (2, 2));
@@ -2831,49 +2835,134 @@ join:
 }
 
 #[test]
-fn adjacent_static_result_pair_consumes_a_new_future_each_iteration() {
+fn adjacent_static_result_pairs_accept_high_sparse_ids() {
+    let count = crate::MAX_STATIC_RESULTS;
+    let fixture = |id| {
+        qir(
+            &format!(
+                r"entry:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 {id} to ptr))
+  %value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))
+  br i1 %value, label %one, label %zero
+one:
+  ret i64 1
+zero:
+  ret i64 0"
+            ),
+            "",
+            false,
+            false,
+        )
+        .replace(
+            r#""required_num_results"="2""#,
+            &format!(r#""required_num_results"="{count}""#),
+        )
+    };
+    let ll = fixture(count - 1);
+    assert!(!entry_uses_result_slots(&ll));
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 1);
+        assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 1, 0));
+    }
+    assert_rejected(
+        &fixture(count),
+        &format!("Result index {count} exceeds required_num_results ({count})"),
+    );
+}
+
+#[test]
+fn adjacent_pairs_reuse_result_id_across_branches_and_loop_iterations() {
     let ll = qir(
         r"entry:
   br label %repeat
 repeat:
-  %i = phi i64 [ 0, %entry ], [ %next, %repeat ]
-  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
-  %value = call i1 @__quantum__rt__read_result(ptr null)
+  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  %is_odd = icmp eq i64 %i, 1
+  br i1 %is_odd, label %odd, label %even
+step:
   %next = add i64 %i, 1
   %more = icmp ult i64 %next, 3
   br i1 %more, label %repeat, label %done
+odd:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  br label %step
+even:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  br label %step
 done:
-  %exit = zext i1 %value to i64
-  ret i64 %exit",
+  ret i64 0",
         "",
         false,
         false,
     );
 
-    assert_entry_result_slots(&ll, false);
+    assert!(!entry_uses_result_slots(&ll));
     for level in [0, 2] {
-        let rt = execute(&ll, level, None, 1);
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!(
+            rt.outputs,
+            [
+                ("USER:RESULT:out".into(), vec![false]),
+                ("USER:RESULT:out".into(), vec![true]),
+                ("USER:RESULT:out".into(), vec![false]),
+            ],
+        );
         assert_eq!((rt.reads, rt.decrements), (3, 3));
     }
 }
 
 #[test]
-fn instruction_between_measurement_and_read_keeps_slots() {
-    let ll = qir(
-        r"entry:
+fn native_call_outside_an_adjacent_pair_can_omit_nounwind() {
+    let call = "  call void @foreign()\n";
+    for (between, after) in [("", call), (call, "")] {
+        let ll = qir(
+            &format!(
+                r"entry:
   call void @__quantum__qis__mz__body(ptr null, ptr null)
-  call void @__quantum__qis__x__body(ptr null)
-  %value = call i1 @__quantum__rt__read_result(ptr null)
-  br i1 %value, label %one, label %zero
+{between}  %value = call i1 @__quantum__rt__read_result(ptr null)
+{after}  br i1 %value, label %one, label %zero
 one:
   ret i64 1
 zero:
-  ret i64 0",
-        "declare void @__quantum__qis__x__body(ptr)",
-        false,
-        false,
-    );
-    assert_entry_result_slots(&ll, true);
+  ret i64 0"
+            ),
+            "declare void @foreign()",
+            false,
+            false,
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        for level in [0, 2] {
+            let translated = crate::qir_to_qis_with_passthrough_calls(
+                &bc,
+                level,
+                test_target(level),
+                None,
+                &["foreign"],
+            );
+            if between.is_empty() {
+                let output = translated.unwrap();
+                let ctx = Context::create();
+                let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "native_call");
+                let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+                module.verify().unwrap();
+                let native = module.get_function("foreign").unwrap();
+                assert!(
+                    native
+                        .as_global_value()
+                        .as_pointer_value()
+                        .get_first_use()
+                        .is_some()
+                );
+            } else {
+                assert_eq!(
+                    translated.unwrap_err(),
+                    "Pass-through function `foreign` must be nounwind with local static results"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2896,7 +2985,7 @@ done:
         false,
     );
 
-    assert_entry_result_slots(&ll, true);
+    assert!(entry_uses_result_slots(&ll));
     for level in [0, 2] {
         let rt = execute(&ll, level, None, 1);
         assert_eq!((rt.reads, rt.decrements), (1, 2));
