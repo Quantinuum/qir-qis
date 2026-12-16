@@ -1300,6 +1300,25 @@ done:
     }
 }
 
+fn assert_entry_result_slots(ll: &str, uses_slots: bool) {
+    let bc = qir_ll_to_bc(ll).unwrap();
+    let output = qir_to_qis(&bc, 0, "native", None).unwrap();
+    let ctx = Context::create();
+    let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "entry_result_slots");
+    let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+    assert!(module.get_global(super::STATIC_RESULTS).is_none());
+    let sets_pending = module
+        .get_function("___user_qir_entry")
+        .unwrap()
+        .get_basic_blocks()
+        .into_iter()
+        .flat_map(inkwell::basic_block::BasicBlock::get_instructions)
+        .filter_map(|i| inkwell::values::CallSiteValue::try_from(i).ok())
+        .filter_map(inkwell::values::CallSiteValue::get_called_fn_value)
+        .any(|callee| callee.get_name().to_bytes() == b"qir_qis.result_set_pending");
+    assert_eq!(sets_pending, uses_slots, "unexpected slot use at -O0");
+}
+
 #[test]
 fn straight_line_static_results_keep_the_ssa_fast_path() {
     let ll = qir(
@@ -1323,22 +1342,7 @@ output:
         assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 1, 0));
     }
     for (ll, uses_slots) in [(ll, false), (unread_static_measurements(1, false), true)] {
-        let bc = qir_ll_to_bc(&ll).unwrap();
-        let output = qir_to_qis(&bc, 0, "native", None).unwrap();
-        let ctx = Context::create();
-        let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "straight_line");
-        let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
-        assert!(module.get_global(super::STATIC_RESULTS).is_none());
-        let sets_pending = module
-            .get_function("___user_qir_entry")
-            .unwrap()
-            .get_basic_blocks()
-            .into_iter()
-            .flat_map(inkwell::basic_block::BasicBlock::get_instructions)
-            .filter_map(|i| inkwell::values::CallSiteValue::try_from(i).ok())
-            .filter_map(inkwell::values::CallSiteValue::get_called_fn_value)
-            .any(|callee| callee.get_name().to_bytes() == b"qir_qis.result_set_pending");
-        assert_eq!(sets_pending, uses_slots, "unexpected slot use at -O0");
+        assert_entry_result_slots(&ll, uses_slots);
     }
 }
 
@@ -2746,6 +2750,156 @@ fn entry_static_branch_measurements_reach_merge() {
                 assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 1, 0));
             }
         }
+    }
+}
+
+#[test]
+fn adjacent_static_result_pairs_across_a_branch_avoid_slots() {
+    let count = 257;
+    for take_branch in [false, true] {
+        let qubit = if take_branch {
+            "inttoptr (i64 1 to ptr)"
+        } else {
+            "null"
+        };
+        let mut body = format!(
+            r"entry:
+  call void @__quantum__qis__mz__body(ptr {qubit}, ptr null)
+  %cond = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %cond, label %measure, label %done
+measure:
+"
+        );
+        for id in 1..count {
+            writeln!(
+                body,
+                "  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 {id} to ptr))\n  %value{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))",
+            )
+            .unwrap();
+        }
+        body.push_str("  br label %done\ndone:\n  ret i64 0");
+        let ll = qir(&body, "", false, false).replace(
+            r#""required_num_results"="2""#,
+            &format!(r#""required_num_results"="{count}""#),
+        );
+
+        assert_entry_result_slots(&ll, false);
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, 0);
+            let calls = if take_branch { count } else { 1 };
+            assert_eq!((rt.reads, rt.decrements, rt.allocated), (calls, calls, 0));
+        }
+    }
+}
+
+#[test]
+fn adjacent_pair_keeps_branch_join_result_in_slots() {
+    for take_then in [false, true] {
+        let qubit = if take_then {
+            "inttoptr (i64 1 to ptr)"
+        } else {
+            "null"
+        };
+        let ll = qir(
+            &format!(
+                r"entry:
+  call void @__quantum__qis__mz__body(ptr {qubit}, ptr inttoptr (i64 1 to ptr))
+  %cond = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  br i1 %cond, label %then, label %else
+then:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  br label %join
+else:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  br label %join
+join:
+  %value = call i1 @__quantum__rt__read_result(ptr null)
+  %exit = zext i1 %value to i64
+  ret i64 %exit"
+            ),
+            "",
+            false,
+            false,
+        );
+
+        assert_entry_result_slots(&ll, true);
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, u64::from(take_then));
+            assert_eq!((rt.reads, rt.decrements), (2, 2));
+        }
+    }
+}
+
+#[test]
+fn adjacent_static_result_pair_consumes_a_new_future_each_iteration() {
+    let ll = qir(
+        r"entry:
+  br label %repeat
+repeat:
+  %i = phi i64 [ 0, %entry ], [ %next, %repeat ]
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  %value = call i1 @__quantum__rt__read_result(ptr null)
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 3
+  br i1 %more, label %repeat, label %done
+done:
+  %exit = zext i1 %value to i64
+  ret i64 %exit",
+        "",
+        false,
+        false,
+    );
+
+    assert_entry_result_slots(&ll, false);
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 1);
+        assert_eq!((rt.reads, rt.decrements), (3, 3));
+    }
+}
+
+#[test]
+fn instruction_between_measurement_and_read_keeps_slots() {
+    let ll = qir(
+        r"entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  call void @__quantum__qis__x__body(ptr null)
+  %value = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %value, label %one, label %zero
+one:
+  ret i64 1
+zero:
+  ret i64 0",
+        "declare void @__quantum__qis__x__body(ptr)",
+        false,
+        false,
+    );
+    assert_entry_result_slots(&ll, true);
+}
+
+#[test]
+fn adjacent_read_of_another_result_keeps_pending_future_cleanup() {
+    let ll = qir(
+        r"entry:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  %cond = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %cond, label %then, label %done
+then:
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))
+  %cached = call i1 @__quantum__rt__read_result(ptr null)
+  %value = zext i1 %cached to i64
+  br label %done
+done:
+  %exit = phi i64 [ 0, %entry ], [ %value, %then ]
+  ret i64 %exit",
+        "",
+        false,
+        false,
+    );
+
+    assert_entry_result_slots(&ll, true);
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 1);
+        assert_eq!((rt.reads, rt.decrements), (1, 2));
     }
 }
 

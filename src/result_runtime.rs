@@ -1452,10 +1452,16 @@ pub fn helpers_use_results(module: &Module<'_>, entry: FunctionValue<'_>) -> boo
         })
 }
 
+struct LiteralResultCall<'ctx> {
+    access: ScalarAccess,
+    id: u64,
+    instruction: InstructionValue<'ctx>,
+}
+
 /// A computed result can name any declared ID, so compact indexing is unavailable.
 fn entry_literal_result_calls(
     block: BasicBlock<'_>,
-) -> Result<Option<Vec<(ScalarAccess, u64)>>, String> {
+) -> Result<Option<Vec<LiteralResultCall<'_>>>, String> {
     use inkwell::values::{BasicValueEnum, Operand};
 
     let mut calls = Vec::new();
@@ -1481,12 +1487,16 @@ fn entry_literal_result_calls(
         let Ok(id) = crate::convert::get_result_index(pointer) else {
             return Ok(None);
         };
-        calls.push((access, id));
+        calls.push(LiteralResultCall {
+            access,
+            id,
+            instruction,
+        });
     }
     Ok(Some(calls))
 }
 
-type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<(ScalarAccess, u64)>)>;
+type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<LiteralResultCall<'ctx>>)>;
 
 fn result_cfg_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
     block.get_terminator().into_iter().flat_map(|terminator| {
@@ -1811,7 +1821,7 @@ fn validate_entry_result_measurements<'ctx>(
     let mut measurements = HashMap::<u64, HashSet<_>>::new();
     let mut early_uses = HashMap::<u64, HashSet<_>>::new();
     for (&block, (_, calls)) in blocks {
-        for &(access, id) in calls {
+        for &LiteralResultCall { access, id, .. } in calls {
             if access == ScalarAccess::Measure {
                 measurements.entry(id).or_default().insert(block);
             } else if !measurements
@@ -2145,6 +2155,21 @@ enum EntryResultLowering<'ctx> {
     ValidateSlots,
 }
 
+/// Each measurement is consumed in its own block before any intervening call or branch.
+fn all_result_calls_are_adjacent_pairs(blocks: &ScalarCallsByBlock<'_>) -> bool {
+    blocks.values().all(|(_, calls)| {
+        calls.chunks(2).all(|pair| {
+            let [measure, read] = pair else {
+                return false;
+            };
+            measure.access == ScalarAccess::Measure
+                && read.access == ScalarAccess::Read
+                && measure.id == read.id
+                && measure.instruction.get_next_instruction() == Some(read.instruction)
+        })
+    })
+}
+
 /// A complete straight-line scan proves measurement availability even when
 /// pending futures require slots. SSA lowering follows this execution order.
 fn entry_result_lowering<'ctx>(
@@ -2171,7 +2196,7 @@ fn entry_result_lowering<'ctx>(
             // with result operations can change the order of the SSA cache.
             lexical_order &= *lexical_index == seen_result_blocks;
             seen_result_blocks = seen_result_blocks.saturating_add(1);
-            for &(access, id) in calls {
+            for &LiteralResultCall { access, id, .. } in calls {
                 match access {
                     ScalarAccess::Measure => {
                         overwritten |= pending.insert(id, true) == Some(true);
@@ -2347,6 +2372,9 @@ pub fn initialize_static_results<'ctx>(
             }
             EntryResultLowering::Slots => {}
             EntryResultLowering::ValidateSlots => {
+                if all_result_calls_are_adjacent_pairs(&blocks) {
+                    return Ok(None);
+                }
                 validate_entry_result_measurements(entry, &blocks)?;
             }
         }
@@ -2354,7 +2382,7 @@ pub fn initialize_static_results<'ctx>(
         // other resources (such as static qubits) use shared storage.
         let mut ids: Vec<_> = blocks
             .into_values()
-            .flat_map(|(_, calls)| calls.into_iter().map(|(_, id)| id))
+            .flat_map(|(_, calls)| calls.into_iter().map(|call| call.id))
             .collect();
         ids.sort_unstable();
         ids.dedup();
