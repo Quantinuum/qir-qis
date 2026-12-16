@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.12](https://github.com/Quantinuum/qir-qis/compare/v0.1.11...v0.1.12) (2026-12-16)
+
+
+### Bug Fixes
+
+* **ci:** restore Linux wheel builds with `cibuildwheel` 4.4 ([#222](https://github.com/Quantinuum/qir-qis/issues/222)) ([b3c26ce](https://github.com/Quantinuum/qir-qis/commit/b3c26ce50e6aa495ce22478c76dac4b36fe9a2ff))
+* **deps:** refresh Python tooling and migrate to Selene 0.3 ([#177](https://github.com/Quantinuum/qir-qis/issues/177)) ([3ef777c](https://github.com/Quantinuum/qir-qis/commit/3ef777c432c6fd052ae79e3299379ac1bbcf5f90))
+* **deps:** update serde_json to resolve audit vulnerabilities ([#217](https://github.com/Quantinuum/qir-qis/issues/217)) ([5080fc7](https://github.com/Quantinuum/qir-qis/commit/5080fc7ad9cc54f7943769ccf8ef96bc2b9ca34a))
+* handle empty output tags and preserve record schemas ([#202](https://github.com/Quantinuum/qir-qis/issues/202)) ([29a1e51](https://github.com/Quantinuum/qir-qis/commit/29a1e517962861b8ce4d700bb71714564946401c))
+* make static result lowering control-flow safe ([#203](https://github.com/Quantinuum/qir-qis/issues/203)) ([4533cd6](https://github.com/Quantinuum/qir-qis/commit/4533cd69bfc2e31b3d31b3906bcabdc8eb6e7d1e))
+* preserve explicit result labels on fallback collisions ([#199](https://github.com/Quantinuum/qir-qis/issues/199)) ([39f5067](https://github.com/Quantinuum/qir-qis/commit/39f50672f22fe5e690e5d72f65583c698c5e2e24))
+* reject recursive QIR call cycles before lowering ([#201](https://github.com/Quantinuum/qir-qis/issues/201)) ([deec4b7](https://github.com/Quantinuum/qir-qis/commit/deec4b74df0bf5bbc17e182e8940fc6f63612e4f))
+* reject unsupported computed static qubit handles ([#200](https://github.com/Quantinuum/qir-qis/issues/200)) ([941c19e](https://github.com/Quantinuum/qir-qis/commit/941c19ea4798e3363135055d3b6df02b91068c8a))
+* support array-loaded static result IDs in entry-only programs ([#219](https://github.com/Quantinuum/qir-qis/issues/219)) ([a46587b](https://github.com/Quantinuum/qir-qis/commit/a46587b2a71e7ba9a6dc1d4f5170ea78b9825edf))
+* support static result arrays and dynamic result lifetimes ([#189](https://github.com/Quantinuum/qir-qis/issues/189)) ([d4ee1a6](https://github.com/Quantinuum/qir-qis/commit/d4ee1a6a202db68c2945f328f5e7710068cde03f))
+* **validation:** reject QIR barrier arity mismatches ([#218](https://github.com/Quantinuum/qir-qis/issues/218)) ([f1fe84c](https://github.com/Quantinuum/qir-qis/commit/f1fe84c364171c457b689bfb3cfc98462f8e8201))
+
+
+### Performance Improvements
+
+* **validation:** avoid direct operand position allocations ([#164](https://github.com/Quantinuum/qir-qis/issues/164)) ([256bc7f](https://github.com/Quantinuum/qir-qis/commit/256bc7f337c326a940253acf3504a437ab54725c))
+
 ## [0.1.11](https://github.com/Quantinuum/qir-qis/compare/v0.1.10...v0.1.11) (2026-09-01)
 
 
