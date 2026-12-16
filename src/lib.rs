@@ -48,8 +48,8 @@ mod aux {
         convert::{
             INIT_QARRAY_FN, add_print_call, build_result_global, checked_qubit_index,
             convert_globals, create_reset_call, extract_label_from_tag, get_or_create_function,
-            get_required_num_qubits, get_required_num_qubits_strict, get_result_index,
-            get_result_vars, get_static_qubit_index, get_string_label,
+            get_required_num_qubits, get_required_num_qubits_strict, get_required_num_results,
+            get_result_index, get_static_qubit_index, get_string_label,
             is_reserved_passthrough_name, lower_tuple_or_array_output, parse_gep,
             record_classical_output, replace_rxy_call, replace_rz_call, replace_rzz_call,
             resolve_output_tag,
@@ -73,8 +73,8 @@ mod aux {
         module::{Linkage, Module},
         types::{ArrayType, BasicMetadataTypeEnum, BasicTypeEnum, FunctionType},
         values::{
-            AnyValue, AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum,
-            CallSiteValue, FunctionValue, InstructionOpcode, PointerValue,
+            AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue,
+            FunctionValue, InstructionOpcode, PointerValue,
         },
     };
 
@@ -1278,7 +1278,47 @@ mod aux {
         capability_errors
     }
 
-    type CachedResult<'ctx> = Option<(BasicValueEnum<'ctx>, Option<BasicValueEnum<'ctx>>)>;
+    struct CachedResult<'ctx> {
+        future: BasicValueEnum<'ctx>,
+        value: Option<BasicValueEnum<'ctx>>,
+    }
+
+    struct ResultSsaCache<'ctx> {
+        declared_count: usize,
+        measurements: HashMap<usize, CachedResult<'ctx>>,
+    }
+
+    impl<'ctx> ResultSsaCache<'ctx> {
+        fn new(declared_count: usize) -> Self {
+            Self {
+                declared_count,
+                measurements: HashMap::new(),
+            }
+        }
+
+        fn record_measurement(
+            &mut self,
+            result_id: u64,
+            future: BasicValueEnum<'ctx>,
+        ) -> Result<(), String> {
+            let index = checked_result_index(result_id, self.declared_count)?;
+            self.measurements.insert(
+                index,
+                CachedResult {
+                    future,
+                    value: None,
+                },
+            );
+            Ok(())
+        }
+
+        fn measurement_mut(&mut self, result_id: u64) -> Result<&mut CachedResult<'ctx>, String> {
+            let index = checked_result_index(result_id, self.declared_count)?;
+            self.measurements
+                .get_mut(&index)
+                .ok_or_else(|| "Expected measurement handle".to_string())
+        }
+    }
 
     // SAFETY: `ProcessCallArgs` is created and consumed synchronously within a single
     // `process_call_instruction` invocation. The raw pointers below point at
@@ -1297,7 +1337,7 @@ mod aux {
         capability_flags: CapabilityFlags,
         global_mapping: *const HashMap<String, inkwell::values::GlobalValue<'ctx>>,
         local_result_slot: Option<PointerValue<'ctx>>,
-        result_ssa: Option<*mut Vec<CachedResult<'ctx>>>,
+        result_ssa: Option<*mut ResultSsaCache<'ctx>>,
     }
 
     /// Lower only the captured original calls; generated runtime calls are never revisited.
@@ -1326,7 +1366,7 @@ mod aux {
             local_results,
             module.get_global(STATIC_RESULTS),
         ) {
-            (false, None, None) => Some(get_result_vars(entry_fn)?),
+            (false, None, None) => Some(ResultSsaCache::new(get_required_num_results(entry_fn)?)),
             _ => None,
         };
         let required_num_qubits = if capability_flags.dynamic_qubit_management {
@@ -1946,7 +1986,7 @@ mod aux {
         result_ptr: PointerValue<'ctx>,
         capability_flags: CapabilityFlags,
         local_result_slot: Option<PointerValue<'ctx>>,
-        result_ssa: Option<&mut [CachedResult<'ctx>]>,
+        result_ssa: Option<&mut ResultSsaCache<'ctx>>,
     ) -> Result<BasicValueEnum<'ctx>, String> {
         let Some(result_ssa) = result_ssa else {
             let read_func = if local_result_slot.is_some() {
@@ -1965,47 +2005,33 @@ mod aux {
             );
         };
 
-        let result_idx_usize =
-            checked_result_index(get_result_index(result_ptr)?, result_ssa.len())?;
-        let meas_handle = result_ssa[result_idx_usize]
-            .ok_or_else(|| "Expected measurement handle".to_string())?;
-        result_ssa[result_idx_usize]
-            .and_then(|v| v.1)
-            .and_then(|val: BasicValueEnum<'_>| val.as_instruction_value())
-            .map_or_else(
-                || {
-                    let read_func = get_or_create_function(
-                        module,
-                        "___read_future_bool",
-                        ctx.bool_type().fn_type(&[ctx.i64_type().into()], false),
-                    );
-                    let bool_val = call_basic_value(
-                        builder,
-                        read_func,
-                        &[meas_handle.0.into()],
-                        "bool",
-                        "Failed to build call for read_future_bool",
-                        "Failed to get basic value from read_future_bool call",
-                    )?;
-                    let dec_func = get_or_create_function(
-                        module,
-                        "___dec_future_refcount",
-                        ctx.void_type().fn_type(&[ctx.i64_type().into()], false),
-                    );
-                    let _ = builder
-                        .build_call(dec_func, &[meas_handle.0.into()], "")
-                        .map_err(|e| {
-                            format!("Failed to build call for dec_future_refcount: {e}")
-                        })?;
-                    result_ssa[result_idx_usize] = Some((meas_handle.0, Some(bool_val)));
-                    Ok(bool_val)
-                },
-                |val: inkwell::values::InstructionValue<'_>| {
-                    val.as_any_value_enum()
-                        .try_into()
-                        .map_err(|()| "Expected BasicValueEnum".to_string())
-                },
-            )
+        let result = result_ssa.measurement_mut(get_result_index(result_ptr)?)?;
+        if let Some(value) = result.value {
+            return Ok(value);
+        }
+        let read_func = get_or_create_function(
+            module,
+            "___read_future_bool",
+            ctx.bool_type().fn_type(&[ctx.i64_type().into()], false),
+        );
+        let value = call_basic_value(
+            builder,
+            read_func,
+            &[result.future.into()],
+            "bool",
+            "Failed to build call for read_future_bool",
+            "Failed to get basic value from read_future_bool call",
+        )?;
+        let dec_func = get_or_create_function(
+            module,
+            "___dec_future_refcount",
+            ctx.void_type().fn_type(&[ctx.i64_type().into()], false),
+        );
+        builder
+            .build_call(dec_func, &[result.future.into()], "")
+            .map_err(|e| format!("Failed to build call for dec_future_refcount: {e}"))?;
+        result.value = Some(value);
+        Ok(value)
     }
 
     fn get_or_create_result_output_global<'ctx>(
@@ -2653,8 +2679,7 @@ mod aux {
         // Store measurement result
         if let Some(result_ssa) = result_ssa {
             let result_ssa = unsafe { &mut *result_ssa };
-            let result_idx = checked_result_index(get_result_index(result_ptr)?, result_ssa.len())?;
-            result_ssa[result_idx] = Some((meas, None));
+            result_ssa.record_measurement(get_result_index(result_ptr)?, meas)?;
         } else {
             let result_ptr = match local_result_slot {
                 Some(slot) => slot,
@@ -2948,7 +2973,7 @@ mod aux {
         let instr = &instr;
         let fn_name = args.fn_name.as_str();
         let global_mapping = global_mapping_ref(args);
-        let result_ssa = result_ssa.map(|cache| unsafe { (&mut *cache).as_mut_slice() });
+        let result_ssa = result_ssa.map(|cache| unsafe { &mut *cache });
         let call_args: Vec<BasicValueEnum> = extract_operands(instr)?;
         let result_ptr = call_args[0].into_pointer_value();
 
@@ -2999,12 +3024,12 @@ mod aux {
         Ok(())
     }
 
-    pub fn checked_result_index(result_idx: u64, result_ssa_len: usize) -> Result<usize, String> {
+    pub fn checked_result_index(result_idx: u64, declared_count: usize) -> Result<usize, String> {
         let result_idx_usize = usize::try_from(result_idx)
             .map_err(|e| format!("Failed to convert result index to usize: {e}"))?;
-        if result_idx_usize >= result_ssa_len {
+        if result_idx_usize >= declared_count {
             return Err(format!(
-                "Result index {result_idx} exceeds required_num_results ({result_ssa_len})"
+                "Result index {result_idx} exceeds required_num_results ({declared_count})"
             ));
         }
         Ok(result_idx_usize)
@@ -3240,7 +3265,18 @@ mod aux {
 
     #[cfg(test)]
     mod tests {
-        use super::format_grouped_module_flag_error;
+        use super::{ResultSsaCache, format_grouped_module_flag_error};
+        use inkwell::context::Context;
+
+        #[test]
+        fn ssa_cache_stores_only_measured_ids() {
+            let ctx = Context::create();
+            let mut cache = ResultSsaCache::new(65_535);
+            assert_eq!(cache.measurements.capacity(), 0);
+            let recorded = cache.record_measurement(65_534, ctx.i64_type().const_zero().into());
+            assert_eq!(recorded, Ok(()));
+            assert_eq!(cache.measurements.len(), 1);
+        }
 
         #[test]
         fn test_format_grouped_module_flag_error_returns_none_for_empty_flag_names() {
@@ -3375,15 +3411,15 @@ pub fn qir_to_qis(
 /// Also supports allow-listed unknown `__quantum__qis__*` / `__quantum__rt__*` externals;
 /// [`validate_qir`] still rejects those names (and `___*`).
 ///
-/// Entry-only scalar static results use invocation-local slots when the
-/// compiler cannot use its straight-line SSA path. With `arrays=true`, computed IDs
-/// require one slot per declared result, with bounds and measurement checks
-/// at runtime. Literal-only entries use compact slots for cases such as branches,
-/// overwriting an unread measurement, and returning with an unread measurement.
-/// Preserved native calls (including unknown `___*` calls) require `nounwind`
-/// before local slot cleanup. If helpers use shared static results, native
-/// calls reached through an entry `musttail` require `nocallback` because the
-/// shared table has already been cleared. Either attribute can be supplied on
+/// Entry-only scalar static results use SSA when the compiler proves straight-line
+/// lifetimes or every literal measurement is immediately followed by its single read
+/// or output of the same result ID in the same block. Other entry-only literal
+/// results use compact invocation-local slots. With `arrays=true`, computed IDs
+/// require one slot per declared result, with runtime bounds and measurement checks.
+/// When invocation-local slots need cleanup, preserved native calls (including unknown
+/// `___*` calls) before that cleanup require `nounwind`. If helpers use shared static
+/// results, native calls reached through an entry `musttail` require `nocallback`
+/// because the shared table has already been cleared. Either attribute can be supplied on
 /// the call or callee. Runtime and `wasm` / `cudaq-fnid` adapters are exempt.
 /// The downstream ABI requires normal return when the host continues execution
 /// and excludes unwinding across the entry and nonlocal exits such as `longjmp`.

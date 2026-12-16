@@ -19,6 +19,7 @@ use inkwell::{
     memory_buffer::MemoryBuffer,
     module::Module,
     targets::{InitializationConfig, Target},
+    values::BasicValue,
 };
 use std::{
     alloc::{Layout, alloc, dealloc},
@@ -177,6 +178,16 @@ extern "C" fn print_array(tag: *const u8, len: u64, array: *const BoolArray) {
 }
 
 fn qir(body: &str, helpers: &str, dynamic: bool, arrays: bool) -> String {
+    qir_with_result_count(body, helpers, dynamic, arrays, 2)
+}
+
+fn qir_with_result_count(
+    body: &str,
+    helpers: &str,
+    dynamic: bool,
+    arrays: bool,
+    result_count: u32,
+) -> String {
     format!(
         r#"
 @tag = private constant [4 x i8] c"out\00"
@@ -192,7 +203,7 @@ declare void @__quantum__rt__result_array_record_output(i64, ptr, ptr)
 declare void @__quantum__rt__result_record_output(ptr, ptr)
 declare i1 @__quantum__rt__read_result(ptr)
 declare void @__quantum__qis__mz__body(ptr, ptr) #1
-attributes #0 = {{ "entry_point" "qir_profiles"="adaptive_profile" "output_labeling_schema"="schema_id" "required_num_qubits"="2" "required_num_results"="2" }}
+attributes #0 = {{ "entry_point" "qir_profiles"="adaptive_profile" "output_labeling_schema"="schema_id" "required_num_qubits"="2" "required_num_results"="{result_count}" }}
 attributes #1 = {{ "irreversible" }}
 !llvm.module.flags = !{{!0, !1, !2, !3, !4, !5, !6}}
 !0 = !{{i32 1, !"qir_major_version", i32 2}}
@@ -1258,6 +1269,8 @@ fn branching_static_result_entries_preserve_wasm_and_cudaq_calls() {
         let ll = qir(
             r"entry:
   call void @__quantum__qis__mz__body(ptr null, ptr null)
+  br label %read
+read:
   %cond = call i1 @__quantum__rt__read_result(ptr null)
   br i1 %cond, label %then, label %done
 then:
@@ -1269,6 +1282,7 @@ done:
             false,
             false,
         );
+        assert!(entry_uses_result_slots(&ll));
         let bc = qir_ll_to_bc(&ll).unwrap();
         validate_qir(&bc, None).unwrap();
         for level in [0, 2] {
@@ -1300,6 +1314,24 @@ done:
     }
 }
 
+fn entry_uses_result_slots(ll: &str) -> bool {
+    let bc = qir_ll_to_bc(ll).unwrap();
+    let output = qir_to_qis(&bc, 0, "native", None).unwrap();
+    let ctx = Context::create();
+    let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "entry_result_slots");
+    let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+    assert!(module.get_global(super::STATIC_RESULTS).is_none());
+    module
+        .get_function("___user_qir_entry")
+        .unwrap()
+        .get_basic_blocks()
+        .into_iter()
+        .flat_map(inkwell::basic_block::BasicBlock::get_instructions)
+        .filter_map(|i| inkwell::values::CallSiteValue::try_from(i).ok())
+        .filter_map(inkwell::values::CallSiteValue::get_called_fn_value)
+        .any(|callee| callee.get_name().to_bytes() == b"qir_qis.result_set_pending")
+}
+
 #[test]
 fn straight_line_static_results_keep_the_ssa_fast_path() {
     let ll = qir(
@@ -1323,22 +1355,11 @@ output:
         assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 1, 0));
     }
     for (ll, uses_slots) in [(ll, false), (unread_static_measurements(1, false), true)] {
-        let bc = qir_ll_to_bc(&ll).unwrap();
-        let output = qir_to_qis(&bc, 0, "native", None).unwrap();
-        let ctx = Context::create();
-        let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "straight_line");
-        let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
-        assert!(module.get_global(super::STATIC_RESULTS).is_none());
-        let sets_pending = module
-            .get_function("___user_qir_entry")
-            .unwrap()
-            .get_basic_blocks()
-            .into_iter()
-            .flat_map(inkwell::basic_block::BasicBlock::get_instructions)
-            .filter_map(|i| inkwell::values::CallSiteValue::try_from(i).ok())
-            .filter_map(inkwell::values::CallSiteValue::get_called_fn_value)
-            .any(|callee| callee.get_name().to_bytes() == b"qir_qis.result_set_pending");
-        assert_eq!(sets_pending, uses_slots, "unexpected slot use at -O0");
+        assert_eq!(
+            entry_uses_result_slots(&ll),
+            uses_slots,
+            "unexpected slot use at -O0"
+        );
     }
 }
 
@@ -2746,6 +2767,239 @@ fn entry_static_branch_measurements_reach_merge() {
                 assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 1, 0));
             }
         }
+    }
+}
+
+#[test]
+fn adjacent_static_result_pairs_across_a_branch_avoid_slots() {
+    let count = 257;
+    for take_branch in [false, true] {
+        let qubit = if take_branch {
+            "inttoptr (i64 1 to ptr)"
+        } else {
+            "null"
+        };
+        let mut body = format!(
+            r"entry:
+  call void @__quantum__qis__mz__body(ptr {qubit}, ptr null)
+  %cond = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %cond, label %measure, label %done
+measure:
+"
+        );
+        for id in 1..count {
+            writeln!(
+                body,
+                "  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 {id} to ptr))\n  %value{id} = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))",
+            )
+            .unwrap();
+        }
+        body.push_str("  br label %done\ndone:\n  ret i64 0");
+        let ll = qir_with_result_count(&body, "", false, false, count);
+
+        assert!(!entry_uses_result_slots(&ll));
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, 0);
+            let calls = if take_branch {
+                usize::try_from(count).unwrap()
+            } else {
+                1
+            };
+            assert_eq!((rt.reads, rt.decrements, rt.allocated), (calls, calls, 0));
+        }
+    }
+}
+
+#[test]
+fn adjacent_pair_keeps_branch_join_result_in_slots() {
+    for take_then in [false, true] {
+        let qubit = if take_then {
+            "inttoptr (i64 1 to ptr)"
+        } else {
+            "null"
+        };
+        let ll = qir(
+            &format!(
+                r"entry:
+  call void @__quantum__qis__mz__body(ptr {qubit}, ptr inttoptr (i64 1 to ptr))
+  %cond = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  br i1 %cond, label %then, label %else
+then:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  br label %join
+else:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  br label %join
+join:
+  %value = call i1 @__quantum__rt__read_result(ptr null)
+  %exit = zext i1 %value to i64
+  ret i64 %exit"
+            ),
+            "",
+            false,
+            false,
+        );
+
+        assert!(entry_uses_result_slots(&ll));
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, u64::from(take_then));
+            assert_eq!((rt.reads, rt.decrements), (2, 2));
+        }
+    }
+}
+
+#[test]
+fn adjacent_static_result_pairs_accept_high_sparse_ids() {
+    let count = crate::MAX_STATIC_RESULTS;
+    let fixture = |id| {
+        qir_with_result_count(
+            &format!(
+                r"entry:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 {id} to ptr))
+  %value = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 {id} to ptr))
+  br i1 %value, label %one, label %zero
+one:
+  ret i64 1
+zero:
+  ret i64 0"
+            ),
+            "",
+            false,
+            false,
+            count,
+        )
+    };
+    let ll = fixture(count - 1);
+    assert!(!entry_uses_result_slots(&ll));
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 1);
+        assert_eq!((rt.reads, rt.decrements, rt.allocated), (1, 1, 0));
+    }
+    assert_rejected(
+        &fixture(count),
+        &format!("Result index {count} exceeds required_num_results ({count})"),
+    );
+}
+
+#[test]
+fn adjacent_pairs_reuse_result_id_across_branches_and_loop_iterations() {
+    let ll = qir(
+        r"entry:
+  br label %repeat
+repeat:
+  %i = phi i64 [ 0, %entry ], [ %next, %step ]
+  %is_odd = icmp eq i64 %i, 1
+  br i1 %is_odd, label %odd, label %even
+step:
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 3
+  br i1 %more, label %repeat, label %done
+odd:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  br label %step
+even:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  br label %step
+done:
+  ret i64 0",
+        "",
+        false,
+        false,
+    );
+
+    assert!(!entry_uses_result_slots(&ll));
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!(
+            rt.outputs,
+            [
+                ("USER:RESULT:out".into(), vec![false]),
+                ("USER:RESULT:out".into(), vec![true]),
+                ("USER:RESULT:out".into(), vec![false]),
+            ],
+        );
+        assert_eq!((rt.reads, rt.decrements), (3, 3));
+    }
+}
+
+#[test]
+fn native_call_outside_an_adjacent_pair_can_omit_nounwind() {
+    let call = "  call void @foreign()\n";
+    for (between, after) in [("", call), (call, "")] {
+        let ll = qir(
+            &format!(
+                r"entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+{between}  %value = call i1 @__quantum__rt__read_result(ptr null)
+{after}  br i1 %value, label %one, label %zero
+one:
+  ret i64 1
+zero:
+  ret i64 0"
+            ),
+            "declare void @foreign()",
+            false,
+            false,
+        );
+        let bc = qir_ll_to_bc(&ll).unwrap();
+        for level in [0, 2] {
+            let translated = crate::qir_to_qis_with_passthrough_calls(
+                &bc,
+                level,
+                test_target(level),
+                None,
+                &["foreign"],
+            );
+            if between.is_empty() {
+                let output = translated.unwrap();
+                let ctx = Context::create();
+                let buffer = MemoryBuffer::create_from_memory_range_copy(&output, "native_call");
+                let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
+                module.verify().unwrap();
+                let native = module.get_function("foreign").unwrap();
+                assert!(
+                    native
+                        .as_global_value()
+                        .as_pointer_value()
+                        .get_first_use()
+                        .is_some()
+                );
+            } else {
+                assert_eq!(
+                    translated.unwrap_err(),
+                    "Pass-through function `foreign` must be nounwind with local static results"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adjacent_read_of_another_result_keeps_pending_future_cleanup() {
+    let ll = qir(
+        r"entry:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)
+  %cond = call i1 @__quantum__rt__read_result(ptr null)
+  br i1 %cond, label %then, label %done
+then:
+  call void @__quantum__qis__mz__body(ptr null, ptr inttoptr (i64 1 to ptr))
+  %cached = call i1 @__quantum__rt__read_result(ptr null)
+  %value = zext i1 %cached to i64
+  br label %done
+done:
+  %exit = phi i64 [ 0, %entry ], [ %value, %then ]
+  ret i64 %exit",
+        "",
+        false,
+        false,
+    );
+
+    assert!(entry_uses_result_slots(&ll));
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 1);
+        assert_eq!((rt.reads, rt.decrements), (1, 2));
     }
 }
 
