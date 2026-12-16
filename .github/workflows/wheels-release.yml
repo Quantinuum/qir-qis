@@ -84,12 +84,12 @@ jobs:
           ref: ${{ needs.prepare_release_context.outputs.checkout_ref }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
       - name: Install hugrenv LLVM
-        uses: Quantinuum/hugrverse-env/install-hugrenv-action@e8b183a5a583c37ef20ec94b5eaf257e9616cddc # v1.1.1
+        uses: Quantinuum/hugrverse-env/install-hugrenv-action@0a0634b0e63c8624d6047b29f2ae3236e1ac0ddb # v1.2.0
         with:
           packages: "llvm"
 
@@ -98,7 +98,7 @@ jobs:
         run: echo "HUGRENV_PATH=${LLVM_SYS_211_PREFIX}" >>"$GITHUB_ENV"
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3
+        uses: pypa/cibuildwheel@v4.4
 
       - uses: actions/upload-artifact@v7
         with:
