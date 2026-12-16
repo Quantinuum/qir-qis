@@ -60,7 +60,7 @@ mod aux {
             ensure_dynamic_result_array_allocate, ensure_dynamic_result_array_record_output,
             ensure_dynamic_result_array_release, ensure_dynamic_result_read,
             ensure_dynamic_result_release, ensure_result_setter, result_read_function,
-            result_slot_pointer,
+            result_slot_pointer, write_result_slot,
         },
         utils::extract_operands,
     };
@@ -74,7 +74,7 @@ mod aux {
         types::{ArrayType, BasicMetadataTypeEnum, BasicTypeEnum, FunctionType},
         values::{
             AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue,
-            FunctionValue, InstructionOpcode, PointerValue,
+            FunctionValue, InstructionOpcode, IntValue, PointerValue,
         },
     };
 
@@ -120,23 +120,28 @@ mod aux {
         "__quantum__rt__int_record_output",
     ];
 
+    #[allow(
+        clippy::struct_excessive_bools,
+        reason = "each field mirrors an independent QIR capability flag"
+    )]
     #[derive(Clone, Copy, Debug, Default)]
     pub struct CapabilityFlags {
         pub dynamic_qubit_management: bool,
         pub dynamic_result_management: bool,
         pub arrays: bool,
+        pub writable_results: bool,
     }
 
     fn is_capability_gated_rt_function(fn_name: &str) -> bool {
-        ResultOp::from_name(fn_name)
-            .is_some_and(|op| op.is_array() || matches!(op, ResultOp::Allocate | ResultOp::Release))
-            || matches!(
-                fn_name,
-                "__quantum__rt__qubit_allocate"
-                    | "__quantum__rt__qubit_release"
-                    | "__quantum__rt__qubit_array_allocate"
-                    | "__quantum__rt__qubit_array_release"
-            )
+        ResultOp::from_name(fn_name).is_some_and(|op| {
+            op.is_array() || matches!(op, ResultOp::Allocate | ResultOp::Release | ResultOp::Write)
+        }) || matches!(
+            fn_name,
+            "__quantum__rt__qubit_allocate"
+                | "__quantum__rt__qubit_release"
+                | "__quantum__rt__qubit_array_allocate"
+                | "__quantum__rt__qubit_array_release"
+        )
     }
 
     fn is_i64_type(type_: BasicMetadataTypeEnum<'_>) -> bool {
@@ -207,6 +212,7 @@ mod aux {
                 "dynamic_result_management",
             ),
             arrays: module_flag_is_enabled(&module_flags, "arrays"),
+            writable_results: module_flag_is_enabled(&module_flags, "writable_results"),
         }
     }
 
@@ -752,12 +758,14 @@ mod aux {
             &["i1 false", "i1 true"],
             &mut module_flag_errors,
         );
-        validate_optional_module_flag(
-            &module_flags,
-            "arrays",
-            &["i1 false", "i1 true"],
-            &mut module_flag_errors,
-        );
+        for flag in ["arrays", "writable_results"] {
+            validate_optional_module_flag(
+                &module_flags,
+                flag,
+                &["i1 false", "i1 true"],
+                &mut module_flag_errors,
+            );
+        }
         errors.extend(module_flag_errors.into_messages());
     }
 
@@ -1278,43 +1286,33 @@ mod aux {
         capability_errors
     }
 
-    struct CachedResult<'ctx> {
-        future: BasicValueEnum<'ctx>,
-        value: Option<BasicValueEnum<'ctx>>,
+    enum CachedResult<'ctx> {
+        Pending(IntValue<'ctx>),
+        Ready(IntValue<'ctx>),
     }
 
     struct ResultSsaCache<'ctx> {
         declared_count: usize,
-        measurements: HashMap<usize, CachedResult<'ctx>>,
+        results: HashMap<usize, CachedResult<'ctx>>,
     }
 
     impl<'ctx> ResultSsaCache<'ctx> {
         fn new(declared_count: usize) -> Self {
             Self {
                 declared_count,
-                measurements: HashMap::new(),
+                results: HashMap::new(),
             }
         }
 
-        fn record_measurement(
-            &mut self,
-            result_id: u64,
-            future: BasicValueEnum<'ctx>,
-        ) -> Result<(), String> {
+        fn record(&mut self, result_id: u64, result: CachedResult<'ctx>) -> Result<(), String> {
             let index = checked_result_index(result_id, self.declared_count)?;
-            self.measurements.insert(
-                index,
-                CachedResult {
-                    future,
-                    value: None,
-                },
-            );
+            self.results.insert(index, result);
             Ok(())
         }
 
-        fn measurement_mut(&mut self, result_id: u64) -> Result<&mut CachedResult<'ctx>, String> {
+        fn result_mut(&mut self, result_id: u64) -> Result<&mut CachedResult<'ctx>, String> {
             let index = checked_result_index(result_id, self.declared_count)?;
-            self.measurements
+            self.results
                 .get_mut(&index)
                 .ok_or_else(|| "Expected measurement handle".to_string())
         }
@@ -1678,6 +1676,21 @@ mod aux {
                 lower_dynamic_result_array_record_output(args)?;
                 Ok(BuiltinCallHandling::Handled)
             }
+            "__quantum__rt__write_result" => {
+                let [
+                    BasicValueEnum::IntValue(value),
+                    BasicValueEnum::PointerValue(result),
+                    ..,
+                ] = *extract_operands(&args.instr)?.as_slice()
+                else {
+                    return Err("Malformed QIR result write".into());
+                };
+                let builder = args.ctx.create_builder();
+                builder.position_before(&args.instr);
+                store_result(args, &builder, result, CachedResult::Ready(value))?;
+                args.instr.erase_from_basic_block();
+                Ok(BuiltinCallHandling::Handled)
+            }
             "__quantum__rt__read_result" | "__quantum__rt__result_record_output" => {
                 handle_read_result_call(args)?;
                 Ok(BuiltinCallHandling::Handled)
@@ -1987,7 +2000,7 @@ mod aux {
         capability_flags: CapabilityFlags,
         local_result_slot: Option<PointerValue<'ctx>>,
         result_ssa: Option<&mut ResultSsaCache<'ctx>>,
-    ) -> Result<BasicValueEnum<'ctx>, String> {
+    ) -> Result<IntValue<'ctx>, String> {
         let Some(result_ssa) = result_ssa else {
             let read_func = if local_result_slot.is_some() {
                 ensure_dynamic_result_read(ctx, module)
@@ -2002,13 +2015,15 @@ mod aux {
                 "bool",
                 "Failed to build call for dynamic result read",
                 "Failed to get basic value from dynamic result read call",
-            );
+            )
+            .map(BasicValueEnum::into_int_value);
         };
 
-        let result = result_ssa.measurement_mut(get_result_index(result_ptr)?)?;
-        if let Some(value) = result.value {
-            return Ok(value);
-        }
+        let result = result_ssa.result_mut(get_result_index(result_ptr)?)?;
+        let future = match *result {
+            CachedResult::Ready(value) => return Ok(value),
+            CachedResult::Pending(future) => future,
+        };
         let read_func = get_or_create_function(
             module,
             "___read_future_bool",
@@ -2017,20 +2032,21 @@ mod aux {
         let value = call_basic_value(
             builder,
             read_func,
-            &[result.future.into()],
+            &[future.into()],
             "bool",
             "Failed to build call for read_future_bool",
             "Failed to get basic value from read_future_bool call",
-        )?;
+        )?
+        .into_int_value();
         let dec_func = get_or_create_function(
             module,
             "___dec_future_refcount",
             ctx.void_type().fn_type(&[ctx.i64_type().into()], false),
         );
         builder
-            .build_call(dec_func, &[result.future.into()], "")
+            .build_call(dec_func, &[future.into()], "")
             .map_err(|e| format!("Failed to build call for dec_future_refcount: {e}"))?;
-        result.value = Some(value);
+        *result = CachedResult::Ready(value);
         Ok(value)
     }
 
@@ -2620,6 +2636,37 @@ mod aux {
         Ok(())
     }
 
+    fn store_result<'ctx>(
+        args: &ProcessCallArgs<'ctx>,
+        builder: &inkwell::builder::Builder<'ctx>,
+        result_ptr: PointerValue<'ctx>,
+        value: CachedResult<'ctx>,
+    ) -> Result<(), String> {
+        if let Some(cache) = args.result_ssa {
+            // SSA selection rules out overwriting a pending future.
+            return unsafe { &mut *cache }.record(get_result_index(result_ptr)?, value);
+        }
+        let ctx = args.ctx;
+        let module = module_ref(args);
+        let slot = match args.local_result_slot {
+            Some(slot) => slot,
+            None => result_slot_pointer(ctx, module, builder, result_ptr)?,
+        };
+        match value {
+            CachedResult::Ready(bit) => write_result_slot(ctx, module, builder, slot, bit),
+            CachedResult::Pending(future) => {
+                builder
+                    .build_call(
+                        ensure_result_setter(ctx, module),
+                        &[slot.into(), future.into()],
+                        "",
+                    )
+                    .map_err(|e| format!("Failed to update dynamic result state: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
     fn handle_mz_call(args: &ProcessCallArgs<'_>) -> Result<(), String> {
         let ProcessCallArgs {
             ctx,
@@ -2627,8 +2674,6 @@ mod aux {
             capability_flags,
             qubit_array,
             qubit_array_type,
-            local_result_slot,
-            result_ssa,
             ..
         } = *args;
         let module = module_ref(args);
@@ -2676,20 +2721,12 @@ mod aux {
             }
         };
 
-        // Store measurement result
-        if let Some(result_ssa) = result_ssa {
-            let result_ssa = unsafe { &mut *result_ssa };
-            result_ssa.record_measurement(get_result_index(result_ptr)?, meas)?;
-        } else {
-            let result_ptr = match local_result_slot {
-                Some(slot) => slot,
-                None => result_slot_pointer(ctx, module, &builder, result_ptr)?,
-            };
-            let set_result_fn = ensure_result_setter(ctx, module);
-            let _ = builder
-                .build_call(set_result_fn, &[result_ptr.into(), meas.into()], "")
-                .map_err(|e| format!("Failed to update dynamic result state: {e}"))?;
-        }
+        store_result(
+            args,
+            &builder,
+            result_ptr,
+            CachedResult::Pending(meas.into_int_value()),
+        )?;
 
         if fn_name == "__quantum__qis__mresetz__body" {
             log::warn!("`__quantum__qis__mresetz__body` is from Q# QDK");
@@ -2991,10 +3028,10 @@ mod aux {
         )?;
 
         if fn_name == "__quantum__rt__read_result" {
-            let instruction_val = bool_val
-                .as_instruction_value()
-                .ok_or("Failed to convert bool_val to instruction value")?;
-            instr.replace_all_uses_with(&instruction_val);
+            // A classical write can supply a constant or an argument.
+            IntValue::try_from(*instr)
+                .map_err(|()| "Expected integer result read")?
+                .replace_all_uses_with(bool_val);
         } else {
             let new_global = get_or_create_result_output_global(
                 ctx,
@@ -3018,7 +3055,7 @@ mod aux {
                 ),
             );
 
-            add_print_call(ctx, &builder, new_global, print_func, bool_val)?;
+            add_print_call(ctx, &builder, new_global, print_func, bool_val.into())?;
         }
         instr.erase_from_basic_block();
         Ok(())
@@ -3265,17 +3302,17 @@ mod aux {
 
     #[cfg(test)]
     mod tests {
-        use super::{ResultSsaCache, format_grouped_module_flag_error};
+        use super::{CachedResult, ResultSsaCache, format_grouped_module_flag_error};
         use inkwell::context::Context;
 
         #[test]
-        fn ssa_cache_stores_only_measured_ids() {
+        fn ssa_cache_stores_only_used_ids() {
             let ctx = Context::create();
             let mut cache = ResultSsaCache::new(65_535);
-            assert_eq!(cache.measurements.capacity(), 0);
-            let recorded = cache.record_measurement(65_534, ctx.i64_type().const_zero().into());
+            assert_eq!(cache.results.capacity(), 0);
+            let recorded = cache.record(65_534, CachedResult::Pending(ctx.i64_type().const_zero()));
             assert_eq!(recorded, Ok(()));
-            assert_eq!(cache.measurements.len(), 1);
+            assert_eq!(cache.results.len(), 1);
         }
 
         #[test]

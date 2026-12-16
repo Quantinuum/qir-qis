@@ -78,6 +78,21 @@ def test_dynamic_result_lifetimes_spec_output() -> None:
     assert "OUTPUT  RESULT_ARRAY    10      life" in output, output  # noqa: S101
 
 
+def test_writable_results_spec_output() -> None:
+    """Every shot should preserve the written bits and their output labels."""
+    for fixture, kind, bits, tag in (
+        ("scalar", "RESULT", "1", "bit"),
+        ("conditional", "RESULT", "1", "default"),
+        ("static_id", "RESULT", "1", "slot"),
+        ("dynamic_array", "RESULT_ARRAY", "10", "bits"),
+    ):
+        output = run_main_spec(f"tests/data/writable_{fixture}.ll")
+        records = [
+            line.split() for line in output.splitlines() if line.startswith("OUTPUT")
+        ]
+        assert records == [["OUTPUT", kind, bits, tag]] * 5, output  # noqa: S101
+
+
 if __name__ == "__main__":
     test_base_spec_output()
     test_base_plain_output()
@@ -85,3 +100,4 @@ if __name__ == "__main__":
     test_dynamic_result_mixed_array_spec_output()
     test_static_result_array_spec_output()
     test_dynamic_result_lifetimes_spec_output()
+    test_writable_results_spec_output()

@@ -635,6 +635,205 @@ fn execute_inner(
     runtime
 }
 
+const WRITABLE_SCALAR: &str = include_str!("../../tests/data/writable_scalar.ll");
+const WRITABLE_CONDITIONAL: &str = include_str!("../../tests/data/writable_conditional.ll");
+const WRITABLE_STATIC: &str = include_str!("../../tests/data/writable_static_id.ll");
+const WRITABLE_DYNAMIC: &str = include_str!("../../tests/data/writable_dynamic_array.ll");
+
+fn writable_qir(body: &str, helpers: &str) -> String {
+    let declarations = format!("declare void @__quantum__rt__write_result(i1, ptr)\n{helpers}");
+    let ll = qir(body, &declarations, false, false).replace("!5, !6}", "!5, !6, !7}");
+    format!("{ll}\n!7 = !{{i32 1, !\"writable_results\", i1 true}}")
+}
+
+#[test]
+fn writable_results_require_an_enabled_boolean_flag_only_for_calls() {
+    let flag = r#""writable_results", i1 true"#;
+    for disabled in [r#""writable_results", i1 false"#, r#""unused", i1 true"#] {
+        assert_rejected(
+            &WRITABLE_SCALAR.replace(flag, disabled),
+            "__quantum__rt__write_result requires `writable_results=true`",
+        );
+        let unused = writable_qir("entry:\n  ret i64 0", "").replace(flag, disabled);
+        validate_qir(&qir_ll_to_bc(&unused).unwrap(), None).unwrap();
+    }
+    let invalid = WRITABLE_SCALAR.replace(flag, r#""writable_results", i32 1"#);
+    let bc = qir_ll_to_bc(&invalid).unwrap();
+    assert!(
+        validate_qir(&bc, None)
+            .unwrap_err()
+            .contains("Unsupported writable_results: expected one of i1 false, i1 true")
+    );
+    qir_to_qis(&bc, 0, "native", None).expect_err("malformed flag cannot enable writes");
+}
+
+#[test]
+fn writable_results_preserve_supported_qir_versions() {
+    let v2 = WRITABLE_SCALAR.replace(
+        "\"qir_minor_version\", i32 1",
+        "\"qir_minor_version\", i32 0",
+    );
+    let v1 = format!(
+        "%Result = type opaque\n{}",
+        v2.replace(
+            "\"qir_major_version\", i32 2",
+            "\"qir_major_version\", i32 1"
+        )
+        .replace("ptr", "%Result*")
+        .replace("%Result* @tag", "i8* @tag")
+        .replace(
+            "record_output(%Result*, %Result*)",
+            "record_output(%Result*, i8*)"
+        )
+    );
+    for ll in [&v1, &v2] {
+        for level in [0, 2] {
+            let rt = execute(ll, level, None, 0);
+            assert_eq!(rt.outputs, [("USER:RESULT:bit".into(), vec![true])]);
+        }
+    }
+}
+
+#[test]
+fn writable_result_contract_rejects_bad_types_and_ids() {
+    for signature in [
+        "i1 @__quantum__rt__write_result(i1, ptr)",
+        "void @__quantum__rt__write_result(ptr)",
+        "void @__quantum__rt__write_result(i8, ptr)",
+        "void @__quantum__rt__write_result(i1, i64)",
+        "void @__quantum__rt__write_result(i1, ptr, ...)",
+    ] {
+        let ll = WRITABLE_SCALAR.replace("void @__quantum__rt__write_result(i1, ptr)", signature);
+        assert_rejected(&ll, "Malformed QIR result function declaration");
+    }
+    for args in [
+        "i8 1, ptr null",
+        "i1 true",
+        "i1 true, i64 0",
+        "ptr null, i1 true",
+    ] {
+        let ll = WRITABLE_SCALAR.replace("i1 false, ptr null", args);
+        assert_rejected(&ll, "Malformed QIR result call");
+    }
+    let out_of_bounds = WRITABLE_SCALAR.replace(
+        "i1 false, ptr null",
+        "i1 false, ptr inttoptr (i64 1 to ptr)",
+    );
+    assert_rejected(
+        &out_of_bounds,
+        "Result index 1 exceeds required_num_results (1)",
+    );
+    assert_rejected(
+        &WRITABLE_STATIC.replace("i1 true, ptr %id", "i1 true, ptr @tag"),
+        "Invalid static result ID",
+    );
+}
+
+#[test]
+fn writable_results_execute_with_expected_future_lifetimes() {
+    // The JIT measures odd qubit IDs as true. Swap the guard to exercise the skipped path too.
+    let skipped = WRITABLE_CONDITIONAL.replace(
+        "mz__body(ptr inttoptr (i64 1 to ptr),",
+        "mz__body(ptr null,",
+    );
+    let computed_false = WRITABLE_STATIC.replace("i1 true, ptr %id", "i1 false, ptr %id");
+    for (ll, label, bits, reads, decrements) in [
+        (WRITABLE_SCALAR, "USER:RESULT:bit", vec![true], 0, 0),
+        (
+            WRITABLE_CONDITIONAL,
+            "USER:RESULT:default",
+            vec![false],
+            2,
+            2,
+        ),
+        (&skipped, "USER:RESULT:default", vec![true], 1, 1),
+        (WRITABLE_STATIC, "USER:RESULT:slot", vec![true], 1, 1),
+        (&computed_false, "USER:RESULT:slot", vec![false], 1, 1),
+        (
+            WRITABLE_DYNAMIC,
+            "USER:RESULT_ARRAY:bits",
+            vec![true, false],
+            0,
+            1,
+        ),
+    ] {
+        for level in [0, 2] {
+            let rt = execute(ll, level, None, 0);
+            assert_eq!(rt.outputs, [(label.into(), bits.clone())]);
+            assert_eq!((rt.reads, rt.decrements), (reads, decrements));
+        }
+    }
+}
+
+#[test]
+fn writable_results_preserve_ssa_and_reject_missing_definitions() {
+    let bc = qir_ll_to_bc(WRITABLE_SCALAR).unwrap();
+    let out = qir_to_qis(&bc, 0, "native", None).unwrap();
+    let ctx = Context::create();
+    let module = Module::parse_bitcode_from_buffer(
+        &MemoryBuffer::create_from_memory_range_copy(&out, "scalar"),
+        &ctx,
+    )
+    .unwrap();
+    assert!(module.get_function("qir_qis.result_clear").is_none());
+    assert!(module.get_function("___read_future_bool").is_none());
+    assert!(module.get_global(super::STATIC_RESULTS).is_none());
+    let missing_default = WRITABLE_CONDITIONAL.replace(
+        "call void @__quantum__rt__write_result(i1 true, ptr null)",
+        "",
+    );
+    assert_measurement_proof_fails(&missing_default);
+}
+
+#[test]
+fn writable_results_drop_pending_but_never_cached_futures() {
+    for (read, reads) in [
+        ("", 0),
+        ("%old = call i1 @__quantum__rt__read_result(ptr null)", 1),
+    ] {
+        let ll = writable_qir(
+            &format!(
+                "entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  {read}
+  call void @__quantum__rt__write_result(i1 true, ptr null)
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  ret i64 0"
+            ),
+            "",
+        );
+        for level in [0, 2] {
+            let rt = execute(&ll, level, None, 0);
+            assert_eq!(rt.outputs, [("USER:RESULT:out".into(), vec![true])]);
+            assert_eq!((rt.reads, rt.decrements), (reads, 1));
+        }
+    }
+}
+
+#[test]
+fn writable_results_share_helper_slots_and_release_overwritten_measurements() {
+    let ll = writable_qir(
+        "entry:
+  call void @__quantum__qis__mz__body(ptr null, ptr null)
+  call void @set(ptr null, i1 true)
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)
+  ret i64 0",
+        "define void @set(ptr %id, i1 %bit) {
+  call void @__quantum__rt__write_result(i1 %bit, ptr %id)
+  ret void
+}",
+    );
+    for level in [0, 2] {
+        let rt = execute(&ll, level, None, 0);
+        assert_eq!(rt.outputs, [("USER:RESULT:out".into(), vec![true])]);
+        assert_eq!((rt.reads, rt.decrements), (0, 1));
+    }
+    assert_rejected(
+        &ll.replace("writable_results", "disabled"),
+        "writable_results=true",
+    );
+}
+
 #[test]
 fn result_capabilities_follow_spec_matrix() {
     // QIR Memory_Management.md: array output is independent of dynamic allocation.
