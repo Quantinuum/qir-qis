@@ -4015,6 +4015,7 @@ mod test {
         "tests/data/dynamic_qubit_array_checked.ll",
         "tests/data/dynamic_qubit_array_ssa.ll",
         "tests/data/dynamic_result_alloc.ll",
+        "tests/data/dynamic_result_array.ll",
         "tests/data/dynamic_result_mixed_array_output.ll",
         "tests/data/static_result_array.ll",
         "tests/data/dynamic_result_lifetimes.ll",

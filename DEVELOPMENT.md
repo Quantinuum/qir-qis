@@ -73,7 +73,7 @@ cargo nextest run --all-targets --all-features
 # Compile a single QIR file
 make compile FILE=tests/data/adaptive.ll
 
-# Compile all test files
+# Compile every valid fixture, including the non-terminating loop
 make allcompile
 ```
 
@@ -85,9 +85,13 @@ Test the compiled QIS using [Selene quantum simulator](https://docs.quantinuum.c
 # Simulate a single file (runs 5 shots by default)
 make sim FILE=tests/data/adaptive.ll
 
-# Simulate all test files
+# Simulate every terminating, valid fixture
 make allsim
 ```
+
+Both targets discover `.ll` inputs under `tests/data/` in sorted order and
+ignore generated `.qis.ll` files. Keep rejection cases in `bad/`. The only
+exception is `bad/inf_loop.ll`, which compiles but never returns.
 
 ### Code Quality
 

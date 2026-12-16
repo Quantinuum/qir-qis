@@ -56,27 +56,28 @@ stubs:
 	uvx prek run --files qir_qis.pyi || true
 	uvx ruff check qir_qis.pyi --fix
 
-find_files = \
-	@find tests/data/ \
-		\( -path 'tests/data/bad' \
-		\) -prune -false \
-		-o -name '*.ll' -print
-
+# The infinite loop is a valid translation fixture, but cannot be simulated.
 .PHONY: all_files
+all_files: SHELL := /bin/bash
 all_files:
-	$(find_files) | \
-	while read file; do \
-			$(MAKE) $(TARGET) FILE="$$file" || exit 1; \
-	done
-
+	@set -eo pipefail; \
+	find tests/data -type f -name '*.ll' ! -name '*.qis.ll' \
+		\( ! -path '*/bad/*' $(if $(filter compile,$(TARGET)),-o -name 'inf_loop.ll') \) \
+		-print | LC_ALL=C sort | { \
+		count=0; \
+		while IFS= read -r file; do \
+			$(MAKE) $(TARGET) FILE="$$file" </dev/null; \
+			count=$$((count + 1)); \
+		done; \
+		echo "$(TARGET): $$count fixtures"; \
+		test "$$count" -gt 0; \
+	}
 
 .PHONY: allsim
 allsim:
 	uv sync
-	rm -f tests/data/**/*.qis.ll
 	$(MAKE) TARGET=sim all_files
 
 .PHONY: allcompile
 allcompile:
-	rm -f tests/data/**/*.qis.ll
 	$(MAKE) TARGET=compile all_files
