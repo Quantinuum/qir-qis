@@ -1588,8 +1588,14 @@ pub(crate) fn native_qir_to_qis_call<'a>(
     Ok(())
 }
 
-/// Handles the output of a tuple or array by creating a new global variable
-/// and recording the output.
+/// Borrow the last component of a tag such as `USER:RESULT:label`.
+pub(crate) fn extract_label_from_tag(full_tag: &str) -> &str {
+    full_tag
+        .rsplit_once(':')
+        .map_or(full_tag, |(_, label)| label)
+}
+
+/// Records a tuple or array and updates the caller's mapping to its new global.
 ///
 /// # Errors
 /// Returns an error if the output cannot be handled.
@@ -1600,6 +1606,20 @@ pub fn handle_tuple_or_array_output<'a, S: BuildHasher>(
     global_mapping: &mut HashMap<String, GlobalValue<'a>, S>,
     fn_name: &str,
 ) -> Result<(), String> {
+    let (old_name, new_global) =
+        lower_tuple_or_array_output(ctx, module, instr, global_mapping, fn_name)?;
+    global_mapping.insert(old_name, new_global);
+    Ok(())
+}
+
+/// Internal lowering keeps the original mapping for scalar results sharing the tag.
+pub(crate) fn lower_tuple_or_array_output<'a, S: BuildHasher>(
+    ctx: &'a Context,
+    module: &Module<'a>,
+    instr: InstructionValue,
+    global_mapping: &HashMap<String, GlobalValue<'a>, S>,
+    fn_name: &str,
+) -> Result<(String, GlobalValue<'a>), String> {
     let args: Vec<BasicValueEnum> = (0..instr.get_num_operands())
         .map(|i| {
             let op = instr
@@ -1627,14 +1647,9 @@ pub fn handle_tuple_or_array_output<'a, S: BuildHasher>(
     } else {
         return Err(format!("Output global `{old_name}` not found in mapping"));
     };
-    // Parse the label from the global string (format: USER:RESULT:tag)
-    let old_label = full_tag
-        .rsplit_once(':')
-        .map_or_else(|| full_tag.clone(), |(_, label)| label.to_string());
-
     let (new_const, new_name) = build_result_global(
         ctx,
-        &old_label,
+        extract_label_from_tag(&full_tag),
         &old_name,
         if fn_name == "__quantum__rt__array_record_output" {
             "QIRARRAY"
@@ -1648,7 +1663,6 @@ pub fn handle_tuple_or_array_output<'a, S: BuildHasher>(
     new_global.set_initializer(&new_const);
     new_global.set_linkage(inkwell::module::Linkage::Private);
     new_global.set_constant(true);
-    global_mapping.insert(old_name, new_global);
 
     let param_types = &[
         ctx.ptr_type(AddressSpace::default()).into(),
@@ -1658,7 +1672,7 @@ pub fn handle_tuple_or_array_output<'a, S: BuildHasher>(
     let fn_type = ctx.void_type().fn_type(param_types, false);
     let print_func = get_or_create_function(module, "print_int", fn_type);
     record_classical_output(ctx, instr, new_global, print_func, length)?;
-    Ok(())
+    Ok((old_name, new_global))
 }
 
 #[cfg(test)]

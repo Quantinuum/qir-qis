@@ -1,6 +1,6 @@
 ---
 source: src/convert.rs
-assertion_line: 2705
+assertion_line: 3014
 expression: qis_text.to_string()
 ---
 ; ModuleID = 'qis_module'
@@ -38,175 +38,175 @@ qalloc_fail.i:                                    ; preds = %block_0
 qir_qis.init_qubit.exit:                          ; preds = %block_0
   tail call void @___reset(i64 %qalloc.i)
   store i64 %qalloc.i, ptr @qis_qs, align 16
-  %qalloc.i25 = tail call i64 @___qalloc()
-  %is_fail.i26 = icmp eq i64 %qalloc.i25, -1
-  br i1 %is_fail.i26, label %qalloc_fail.i27, label %qir_qis.init_qubit.exit28
+  %qalloc.i34 = tail call i64 @___qalloc()
+  %is_fail.i35 = icmp eq i64 %qalloc.i34, -1
+  br i1 %is_fail.i35, label %qalloc_fail.i36, label %qir_qis.init_qubit.exit37
 
-qalloc_fail.i27:                                  ; preds = %qir_qis.init_qubit.exit
+qalloc_fail.i36:                                  ; preds = %qir_qis.init_qubit.exit
   tail call void @panic(i32 1001, ptr nonnull @e_qalloc_fail)
   unreachable
 
-qir_qis.init_qubit.exit28:                        ; preds = %qir_qis.init_qubit.exit
-  tail call void @___reset(i64 %qalloc.i25)
-  store i64 %qalloc.i25, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
-  %qalloc.i29 = tail call i64 @___qalloc()
-  %is_fail.i30 = icmp eq i64 %qalloc.i29, -1
-  br i1 %is_fail.i30, label %qalloc_fail.i31, label %qir_qis.init_qubit.exit32
+qir_qis.init_qubit.exit37:                        ; preds = %qir_qis.init_qubit.exit
+  tail call void @___reset(i64 %qalloc.i34)
+  store i64 %qalloc.i34, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
+  %qalloc.i38 = tail call i64 @___qalloc()
+  %is_fail.i39 = icmp eq i64 %qalloc.i38, -1
+  br i1 %is_fail.i39, label %qalloc_fail.i40, label %qir_qis.init_qubit.exit41
 
-qalloc_fail.i31:                                  ; preds = %qir_qis.init_qubit.exit28
+qalloc_fail.i40:                                  ; preds = %qir_qis.init_qubit.exit37
   tail call void @panic(i32 1001, ptr nonnull @e_qalloc_fail)
   unreachable
 
-qir_qis.init_qubit.exit32:                        ; preds = %qir_qis.init_qubit.exit28
-  tail call void @___reset(i64 %qalloc.i29)
-  store i64 %qalloc.i29, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
-  %qalloc.i33 = tail call i64 @___qalloc()
-  %is_fail.i34 = icmp eq i64 %qalloc.i33, -1
-  br i1 %is_fail.i34, label %qalloc_fail.i35, label %qir_qis.init_qubit.exit36
+qir_qis.init_qubit.exit41:                        ; preds = %qir_qis.init_qubit.exit37
+  tail call void @___reset(i64 %qalloc.i38)
+  store i64 %qalloc.i38, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
+  %qalloc.i42 = tail call i64 @___qalloc()
+  %is_fail.i43 = icmp eq i64 %qalloc.i42, -1
+  br i1 %is_fail.i43, label %qalloc_fail.i44, label %qir_qis.init_qubit.exit45
 
-qalloc_fail.i35:                                  ; preds = %qir_qis.init_qubit.exit32
+qalloc_fail.i44:                                  ; preds = %qir_qis.init_qubit.exit41
   tail call void @panic(i32 1001, ptr nonnull @e_qalloc_fail)
   unreachable
 
-qir_qis.init_qubit.exit36:                        ; preds = %qir_qis.init_qubit.exit32
-  tail call void @___reset(i64 %qalloc.i33)
-  store i64 %qalloc.i33, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
-  %qalloc.i37 = tail call i64 @___qalloc()
-  %is_fail.i38 = icmp eq i64 %qalloc.i37, -1
-  br i1 %is_fail.i38, label %qalloc_fail.i39, label %qir_qis.init_qubit.exit40
+qir_qis.init_qubit.exit45:                        ; preds = %qir_qis.init_qubit.exit41
+  tail call void @___reset(i64 %qalloc.i42)
+  store i64 %qalloc.i42, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
+  %qalloc.i46 = tail call i64 @___qalloc()
+  %is_fail.i47 = icmp eq i64 %qalloc.i46, -1
+  br i1 %is_fail.i47, label %qalloc_fail.i48, label %pending.i
 
-qalloc_fail.i39:                                  ; preds = %qir_qis.init_qubit.exit36
+qalloc_fail.i48:                                  ; preds = %qir_qis.init_qubit.exit45
   tail call void @panic(i32 1001, ptr nonnull @e_qalloc_fail)
   unreachable
 
-qir_qis.init_qubit.exit40:                        ; preds = %qir_qis.init_qubit.exit36
-  tail call void @___reset(i64 %qalloc.i37)
-  store i64 %qalloc.i37, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
+pending.i:                                        ; preds = %qir_qis.init_qubit.exit45
+  tail call void @___reset(i64 %qalloc.i46)
+  store i64 %qalloc.i46, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
   %qbit.i.i = load i64, ptr @qis_qs, align 16
   tail call void @___rxy(i64 %qbit.i.i, double 0x400921FB54442D18, double 0.000000e+00)
-  %qbit.i.i41 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
-  tail call void @___rxy(i64 %qbit.i.i41, double 0x400921FB54442D18, double 0.000000e+00)
-  %qbit.i.i42 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
-  tail call void @___rxy(i64 %qbit.i.i42, double 0x400921FB54442D18, double 0.000000e+00)
-  %qbit.i.i43 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
-  tail call void @___rxy(i64 %qbit.i.i43, double 0x400921FB54442D18, double 0.000000e+00)
-  %qbit.i.i44 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
-  tail call void @___rxy(i64 %qbit.i.i44, double 0x400921FB54442D18, double 0.000000e+00)
+  %qbit.i.i50 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
+  tail call void @___rxy(i64 %qbit.i.i50, double 0x400921FB54442D18, double 0.000000e+00)
+  %qbit.i.i51 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
+  tail call void @___rxy(i64 %qbit.i.i51, double 0x400921FB54442D18, double 0.000000e+00)
+  %qbit.i.i52 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
+  tail call void @___rxy(i64 %qbit.i.i52, double 0x400921FB54442D18, double 0.000000e+00)
+  %qbit.i.i53 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
+  tail call void @___rxy(i64 %qbit.i.i53, double 0x400921FB54442D18, double 0.000000e+00)
   %qbit = load i64, ptr @qis_qs, align 16
   %meas = tail call i64 @___lazy_measure(i64 %qbit)
-  %qbit1 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
-  %meas2 = tail call i64 @___lazy_measure(i64 %qbit1)
-  %qbit3 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
-  %meas4 = tail call i64 @___lazy_measure(i64 %qbit3)
-  %qbit5 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
-  %meas6 = tail call i64 @___lazy_measure(i64 %qbit5)
-  %qbit7 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
-  %meas8 = tail call i64 @___lazy_measure(i64 %qbit7)
-  %bool = tail call i1 @___read_future_bool(i64 %meas)
+  %qbit2.pre = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
+  %meas3 = tail call i64 @___lazy_measure(i64 %qbit2.pre)
+  %qbit5.pre = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
+  %meas6 = tail call i64 @___lazy_measure(i64 %qbit5.pre)
+  %qbit8.pre = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
+  %meas9 = tail call i64 @___lazy_measure(i64 %qbit8.pre)
+  %qbit11.pre = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
+  %meas12 = tail call i64 @___lazy_measure(i64 %qbit11.pre)
+  %bool.i = tail call i1 @___read_future_bool(i64 %meas)
   tail call void @___dec_future_refcount(i64 %meas)
-  br i1 %bool, label %block_1, label %block_2
+  br i1 %bool.i, label %block_1, label %pending.i92
 
-block_1:                                          ; preds = %qir_qis.init_qubit.exit40
-  br label %block_2
+block_1:                                          ; preds = %pending.i
+  br label %pending.i92
 
-block_2:                                          ; preds = %block_1, %qir_qis.init_qubit.exit40
-  %var_39 = phi i64 [ 1, %qir_qis.init_qubit.exit40 ], [ 3, %block_1 ]
-  %var_38 = phi i64 [ 10, %qir_qis.init_qubit.exit40 ], [ 8, %block_1 ]
-  %var_37 = phi i64 [ 0, %qir_qis.init_qubit.exit40 ], [ 5, %block_1 ]
-  %var_36 = phi i64 [ 0, %qir_qis.init_qubit.exit40 ], [ 1, %block_1 ]
-  %bool9 = tail call i1 @___read_future_bool(i64 %meas2)
-  tail call void @___dec_future_refcount(i64 %meas2)
-  br i1 %bool9, label %block_3, label %block_4
+pending.i92:                                      ; preds = %block_1, %pending.i
+  %var_39 = phi i64 [ 3, %block_1 ], [ 1, %pending.i ]
+  %var_38 = phi i64 [ 8, %block_1 ], [ 10, %pending.i ]
+  %var_37 = phi i64 [ 5, %block_1 ], [ 0, %pending.i ]
+  %var_36 = phi i64 [ 1, %block_1 ], [ 0, %pending.i ]
+  %bool.i95 = tail call i1 @___read_future_bool(i64 %meas3)
+  tail call void @___dec_future_refcount(i64 %meas3)
+  br i1 %bool.i95, label %block_3, label %pending.i102
 
-block_3:                                          ; preds = %block_2
+block_3:                                          ; preds = %pending.i92
   %var_12 = add nuw nsw i64 %var_36, 1
   %var_13 = add nuw nsw i64 %var_37, 5
   %var_14 = add nsw i64 %var_38, -2
   %var_15 = mul nuw nsw i64 %var_39, 3
-  br label %block_4
+  br label %pending.i102
 
-block_4:                                          ; preds = %block_3, %block_2
-  %var_43 = phi i64 [ %var_39, %block_2 ], [ %var_15, %block_3 ]
-  %var_42 = phi i64 [ %var_38, %block_2 ], [ %var_14, %block_3 ]
-  %var_41 = phi i64 [ %var_37, %block_2 ], [ %var_13, %block_3 ]
-  %var_40 = phi i64 [ %var_36, %block_2 ], [ %var_12, %block_3 ]
-  %bool10 = tail call i1 @___read_future_bool(i64 %meas4)
-  tail call void @___dec_future_refcount(i64 %meas4)
-  br i1 %bool10, label %block_5, label %block_6
+pending.i102:                                     ; preds = %block_3, %pending.i92
+  %var_43 = phi i64 [ %var_15, %block_3 ], [ %var_39, %pending.i92 ]
+  %var_42 = phi i64 [ %var_14, %block_3 ], [ %var_38, %pending.i92 ]
+  %var_41 = phi i64 [ %var_13, %block_3 ], [ %var_37, %pending.i92 ]
+  %var_40 = phi i64 [ %var_12, %block_3 ], [ %var_36, %pending.i92 ]
+  %bool.i105 = tail call i1 @___read_future_bool(i64 %meas6)
+  tail call void @___dec_future_refcount(i64 %meas6)
+  br i1 %bool.i105, label %block_5, label %pending.i112
 
-block_5:                                          ; preds = %block_4
+block_5:                                          ; preds = %pending.i102
   %var_18 = add nuw nsw i64 %var_40, 1
   %var_19 = add nuw nsw i64 %var_41, 5
   %var_20 = add nsw i64 %var_42, -2
   %var_21 = mul nuw nsw i64 %var_43, 3
-  br label %block_6
+  br label %pending.i112
 
-block_6:                                          ; preds = %block_5, %block_4
-  %var_47 = phi i64 [ %var_43, %block_4 ], [ %var_21, %block_5 ]
-  %var_46 = phi i64 [ %var_42, %block_4 ], [ %var_20, %block_5 ]
-  %var_45 = phi i64 [ %var_41, %block_4 ], [ %var_19, %block_5 ]
-  %var_44 = phi i64 [ %var_40, %block_4 ], [ %var_18, %block_5 ]
-  %bool11 = tail call i1 @___read_future_bool(i64 %meas6)
-  tail call void @___dec_future_refcount(i64 %meas6)
-  br i1 %bool11, label %block_7, label %block_8
+pending.i112:                                     ; preds = %block_5, %pending.i102
+  %var_47 = phi i64 [ %var_21, %block_5 ], [ %var_43, %pending.i102 ]
+  %var_46 = phi i64 [ %var_20, %block_5 ], [ %var_42, %pending.i102 ]
+  %var_45 = phi i64 [ %var_19, %block_5 ], [ %var_41, %pending.i102 ]
+  %var_44 = phi i64 [ %var_18, %block_5 ], [ %var_40, %pending.i102 ]
+  %bool.i115 = tail call i1 @___read_future_bool(i64 %meas9)
+  tail call void @___dec_future_refcount(i64 %meas9)
+  br i1 %bool.i115, label %block_7, label %pending.i122
 
-block_7:                                          ; preds = %block_6
+block_7:                                          ; preds = %pending.i112
   %var_24 = add nuw nsw i64 %var_44, 1
   %var_25 = add nuw nsw i64 %var_45, 5
   %var_26 = add nsw i64 %var_46, -2
   %var_27 = mul nuw nsw i64 %var_47, 3
-  br label %block_8
+  br label %pending.i122
 
-block_8:                                          ; preds = %block_7, %block_6
-  %var_51 = phi i64 [ %var_47, %block_6 ], [ %var_27, %block_7 ]
-  %var_50 = phi i64 [ %var_46, %block_6 ], [ %var_26, %block_7 ]
-  %var_49 = phi i64 [ %var_45, %block_6 ], [ %var_25, %block_7 ]
-  %var_48 = phi i64 [ %var_44, %block_6 ], [ %var_24, %block_7 ]
-  %bool12 = tail call i1 @___read_future_bool(i64 %meas8)
-  tail call void @___dec_future_refcount(i64 %meas8)
-  br i1 %bool12, label %block_9, label %block_10
+pending.i122:                                     ; preds = %block_7, %pending.i112
+  %var_51 = phi i64 [ %var_27, %block_7 ], [ %var_47, %pending.i112 ]
+  %var_50 = phi i64 [ %var_26, %block_7 ], [ %var_46, %pending.i112 ]
+  %var_49 = phi i64 [ %var_25, %block_7 ], [ %var_45, %pending.i112 ]
+  %var_48 = phi i64 [ %var_24, %block_7 ], [ %var_44, %pending.i112 ]
+  %bool.i125 = tail call i1 @___read_future_bool(i64 %meas12)
+  tail call void @___dec_future_refcount(i64 %meas12)
+  br i1 %bool.i125, label %block_9, label %block_10
 
-block_9:                                          ; preds = %block_8
+block_9:                                          ; preds = %pending.i122
   %var_30 = add nuw nsw i64 %var_48, 1
   %var_31 = add nuw nsw i64 %var_49, 5
   %var_32 = add nsw i64 %var_50, -2
   %var_33 = mul nuw nsw i64 %var_51, 3
   br label %block_10
 
-block_10:                                         ; preds = %block_9, %block_8
-  %var_55 = phi i64 [ %var_51, %block_8 ], [ %var_33, %block_9 ]
-  %var_54 = phi i64 [ %var_50, %block_8 ], [ %var_32, %block_9 ]
-  %var_53 = phi i64 [ %var_49, %block_8 ], [ %var_31, %block_9 ]
-  %var_52 = phi i64 [ %var_48, %block_8 ], [ %var_30, %block_9 ]
-  %qbit13 = load i64, ptr @qis_qs, align 16
-  tail call void @___reset(i64 %qbit13)
-  %qbit14 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
-  tail call void @___reset(i64 %qbit14)
-  %qbit15 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
-  tail call void @___reset(i64 %qbit15)
-  %qbit16 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
-  tail call void @___reset(i64 %qbit16)
-  %qbit17 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
-  tail call void @___reset(i64 %qbit17)
+block_10:                                         ; preds = %block_9, %pending.i122
+  %var_55 = phi i64 [ %var_33, %block_9 ], [ %var_51, %pending.i122 ]
+  %var_54 = phi i64 [ %var_32, %block_9 ], [ %var_50, %pending.i122 ]
+  %var_53 = phi i64 [ %var_31, %block_9 ], [ %var_49, %pending.i122 ]
+  %var_52 = phi i64 [ %var_30, %block_9 ], [ %var_48, %pending.i122 ]
+  %qbit22 = load i64, ptr @qis_qs, align 16
+  tail call void @___reset(i64 %qbit22)
+  %qbit23 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
+  tail call void @___reset(i64 %qbit23)
+  %qbit24 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
+  tail call void @___reset(i64 %qbit24)
+  %qbit25 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
+  tail call void @___reset(i64 %qbit25)
+  %qbit26 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
+  tail call void @___reset(i64 %qbit26)
   %current_shot = tail call i64 @get_current_shot()
   tail call void @print_int(ptr nonnull @res_s0.1, i64 11, i64 %current_shot)
   tail call void @random_seed(i64 42)
-  %rint18 = tail call i32 @random_int()
-  %rint64 = sext i32 %rint18 to i64
+  %rint27 = tail call i32 @random_int()
+  %rint64 = sext i32 %rint27 to i64
   tail call void @print_int(ptr nonnull @res_rng_int1.2, i64 17, i64 %rint64)
   tail call void @random_advance(i64 -1)
   %rint = tail call i32 @random_int()
   %rint64a = sext i32 %rint to i64
   tail call void @print_int(ptr nonnull @res_rng_int2.3, i64 17, i64 %rint64a)
-  %rfloat19 = tail call double @random_float()
-  tail call void @print_float(ptr nonnull @res_rng_flt.4, i64 18, double %rfloat19)
+  %rfloat28 = tail call double @random_float()
+  tail call void @print_float(ptr nonnull @res_rng_flt.4, i64 18, double %rfloat28)
   br label %random
 
 random:                                           ; preds = %random.backedge, %block_10
   %rintb = tail call i32 @random_rng(i32 5)
   %val64 = sext i32 %rintb to i64
   tail call void @print_int(ptr nonnull @res_rng_intb.5, i64 17, i64 %val64)
-  switch i32 %rintb, label %otherwise [
+  switch i32 %rintb, label %qir_qis.clear_static_results.exit [
     i32 0, label %onzero
     i32 1, label %onone
     i32 2, label %ontwo
@@ -227,20 +227,20 @@ ontwo:                                            ; preds = %random
   tail call void @print_int(ptr nonnull @res_r2.8, i64 11, i64 %var_54)
   br label %random.backedge
 
-otherwise:                                        ; preds = %random
+qir_qis.clear_static_results.exit:                ; preds = %random
   tail call void @print_int(ptr nonnull @res_i0.9, i64 11, i64 %var_55)
   tail call void @print_int(ptr nonnull @res_i1.10, i64 11, i64 %rint64)
-  tail call void @print_float(ptr nonnull @res_f0.11, i64 13, double %rfloat19)
-  %qbit20 = load i64, ptr @qis_qs, align 16
-  tail call void @___qfree(i64 %qbit20)
-  %qbit21 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
-  tail call void @___qfree(i64 %qbit21)
-  %qbit22 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
-  tail call void @___qfree(i64 %qbit22)
-  %qbit23 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
-  tail call void @___qfree(i64 %qbit23)
-  %qbit24 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
-  tail call void @___qfree(i64 %qbit24)
+  tail call void @print_float(ptr nonnull @res_f0.11, i64 13, double %rfloat28)
+  %qbit29 = load i64, ptr @qis_qs, align 16
+  tail call void @___qfree(i64 %qbit29)
+  %qbit30 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 8), align 8
+  tail call void @___qfree(i64 %qbit30)
+  %qbit31 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 16), align 16
+  tail call void @___qfree(i64 %qbit31)
+  %qbit32 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 24), align 8
+  tail call void @___qfree(i64 %qbit32)
+  %qbit33 = load i64, ptr getelementptr inbounds nuw (i8, ptr @qis_qs, i64 32), align 16
+  tail call void @___qfree(i64 %qbit33)
   ret void
 }
 
@@ -266,11 +266,11 @@ load_qubit_invalid:                               ; preds = %entry
   unreachable
 }
 
+declare void @___dec_future_refcount(i64) local_unnamed_addr
+
 declare i64 @___lazy_measure(i64) local_unnamed_addr
 
 declare i1 @___read_future_bool(i64) local_unnamed_addr
-
-declare void @___dec_future_refcount(i64) local_unnamed_addr
 
 declare i64 @get_current_shot() local_unnamed_addr
 

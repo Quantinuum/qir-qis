@@ -1,23 +1,26 @@
 //! Result storage shared by scalar and array lowering.
 //!
-//! Static IDs index a private table; dynamic IDs own heap slots. Keeping slot
-//! cleanup separate from deallocation lets both representations share futures.
+//! Entry-only static results can use SSA or invocation-local slots. Other
+//! static results index a private table, and dynamic results own heap slots.
 #![allow(
     clippy::expect_used,
     reason = "builder operations construct fixed, internally checked LLVM helper layouts"
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 
 use inkwell::{
     AddressSpace, IntPredicate,
     attributes::{Attribute, AttributeLoc},
+    basic_block::BasicBlock,
     builder::Builder,
     context::Context,
     module::{Linkage, Module},
     types::FunctionType,
     values::{
-        AsValueRef, BasicValue, CallSiteValue, FunctionValue, InstructionValue, PointerValue,
+        AsValueRef, BasicValue, CallSiteValue, FunctionValue, InstructionOpcode, InstructionValue,
+        LLVMTailCallKind, PointerValue,
     },
 };
 
@@ -44,6 +47,12 @@ pub enum ResultOp {
     Measure,
     MeasureAlias,
     MeasureReset,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarAccess {
+    Measure,
+    Read,
 }
 
 impl ResultOp {
@@ -116,16 +125,22 @@ impl ResultOp {
         Some(format!("{name} requires {requirement}"))
     }
 
-    const fn result_operand(self) -> Option<u32> {
+    const fn scalar_access(self) -> Option<(ScalarAccess, u32)> {
         match self {
-            Self::Read | Self::Output => Some(0),
-            Self::Measure | Self::MeasureAlias | Self::MeasureReset => Some(1),
+            Self::Read | Self::Output => Some((ScalarAccess::Read, 0)),
+            Self::Measure | Self::MeasureAlias | Self::MeasureReset => {
+                Some((ScalarAccess::Measure, 1))
+            }
             Self::Allocate
             | Self::Release
             | Self::ArrayAllocate
             | Self::ArrayRelease
             | Self::ArrayOutput => None,
         }
+    }
+
+    pub(crate) fn result_operand(self) -> Option<u32> {
+        self.scalar_access().map(|(_, index)| index)
     }
 
     const fn tag_operand(self) -> Option<u32> {
@@ -174,14 +189,26 @@ pub fn snapshot_calls<'ctx>(
     calls
 }
 
-pub fn validate_acyclic_calls(module: &Module<'_>) -> Result<(), String> {
+pub fn validate_call_graph(module: &Module<'_>) -> Result<(), String> {
     let mut callees = HashMap::<_, Vec<_>>::new();
-    for (caller, instruction) in snapshot_calls(module) {
-        if let Ok(call) = CallSiteValue::try_from(instruction) {
-            // Lowering requires direct calls; unresolved targets could hide cycles.
-            let callee =
-                direct_callee(call).ok_or("Function call target must be a direct function")?;
-            callees.entry(caller).or_default().push(callee);
+    for caller in module.get_functions() {
+        for block in caller.get_basic_blocks() {
+            // The call graph and lowering only support ordinary calls.
+            let terminator = block.get_terminator().map(InstructionValue::get_opcode);
+            if terminator == Some(InstructionOpcode::Invoke) {
+                return Err("Unsupported LLVM instruction: invoke".into());
+            }
+            if terminator == Some(InstructionOpcode::CallBr) {
+                return Err("Unsupported LLVM instruction: callbr".into());
+            }
+            for instruction in block.get_instructions() {
+                if let Ok(call) = CallSiteValue::try_from(instruction) {
+                    // Lowering requires direct calls; unresolved targets could hide cycles.
+                    let callee = direct_callee(call)
+                        .ok_or("Function call target must be a direct function")?;
+                    callees.entry(caller).or_default().push(callee);
+                }
+            }
         }
     }
 
@@ -446,7 +473,8 @@ pub fn validate_result_calls(ctx: &Context, module: &Module<'_>) -> ResultValida
             }
         }
     };
-    let table = uses_static_results(module, entry, flags.dynamic_result_management);
+    let computed_ids =
+        allows_computed_static_result_ids(module, entry, flags.dynamic_result_management);
     for function in module.get_functions() {
         for block in function.get_basic_blocks() {
             for instruction in block.get_instructions() {
@@ -516,7 +544,7 @@ pub fn validate_result_calls(ctx: &Context, module: &Module<'_>) -> ResultValida
                     continue;
                 }
                 if let Err(error) =
-                    validate_result_operands(ctx, instruction, op, required, table, name)
+                    validate_result_operands(ctx, instruction, op, required, computed_ids, name)
                 {
                     checks.errors.push(error);
                 }
@@ -531,7 +559,7 @@ fn validate_result_operands(
     instruction: InstructionValue<'_>,
     op: ResultOp,
     required: Option<usize>,
-    table: bool,
+    computed_ids: bool,
     name: &str,
 ) -> Result<(), String> {
     if let (Some(count), Some(index)) = (required, op.result_operand()) {
@@ -547,7 +575,7 @@ fn validate_result_operands(
             Err(_) if count == 0 => {
                 return Err("Scalar result operations require at least one static result".into());
             }
-            Err(_) if table => {}
+            Err(_) if computed_ids => {}
             Err(error) => {
                 return Err(format!(
                     "Failed to inspect result operand for `{name}`: {error}"
@@ -854,7 +882,7 @@ pub fn initialize_dynamic_result_slot<'ctx>(
     clear_dynamic_result_slot(ctx, builder, &slot_ptrs);
 }
 
-pub fn ensure_dynamic_result_setter<'ctx>(
+pub fn ensure_result_setter<'ctx>(
     ctx: &'ctx Context,
     module: &Module<'ctx>,
 ) -> FunctionValue<'ctx> {
@@ -1343,7 +1371,7 @@ pub fn ensure_dynamic_result_array_allocate<'ctx>(
 }
 
 pub fn validate_translation_input(ctx: &Context, module: &Module<'_>) -> Result<(), String> {
-    validate_acyclic_calls(module)?;
+    validate_call_graph(module)?;
     validate_input_symbols(ctx, module)?;
     let checks = validate_result_calls(ctx, module);
     let mut errors = checks.errors;
@@ -1356,7 +1384,12 @@ pub fn validate_translation_input(ctx: &Context, module: &Module<'_>) -> Result<
     }
 }
 
-pub fn uses_static_results(module: &Module<'_>, entry: FunctionValue<'_>, dynamic: bool) -> bool {
+// Keep computed-ID admission independent of the scalar fast-path decision.
+fn allows_computed_static_result_ids(
+    module: &Module<'_>,
+    entry: FunctionValue<'_>,
+    dynamic: bool,
+) -> bool {
     if dynamic {
         return false;
     }
@@ -1372,6 +1405,10 @@ pub fn uses_static_results(module: &Module<'_>, entry: FunctionValue<'_>, dynami
     {
         return true;
     }
+    helpers_use_results(module, entry)
+}
+
+pub fn helpers_use_results(module: &Module<'_>, entry: FunctionValue<'_>) -> bool {
     module
         .get_functions()
         .filter(|function| {
@@ -1396,52 +1433,959 @@ pub fn uses_static_results(module: &Module<'_>, entry: FunctionValue<'_>, dynami
         })
 }
 
+fn entry_scalar_result_calls(block: BasicBlock<'_>) -> Result<Vec<(ScalarAccess, u64)>, String> {
+    use inkwell::values::{BasicValueEnum, Operand};
+
+    block
+        .get_instructions()
+        .filter_map(|instruction| {
+            let call = CallSiteValue::try_from(instruction).ok()?;
+            let callee = call.get_called_fn_value()?;
+            let name = callee.get_name();
+            let op = name.to_str().ok().and_then(ResultOp::from_name)?;
+            let (access, index) = op.scalar_access()?;
+            Some(
+                instruction
+                    .get_operand(index)
+                    .and_then(Operand::value)
+                    .ok_or_else(|| "Missing result operand".into())
+                    .and_then(|value| {
+                        let BasicValueEnum::PointerValue(pointer) = value else {
+                            return Err("Result operand must be a pointer".into());
+                        };
+                        crate::convert::get_result_index(pointer)
+                    })
+                    .map(|id| (access, id)),
+            )
+        })
+        .collect()
+}
+
+type ScalarCallsByBlock<'ctx> = HashMap<BasicBlock<'ctx>, (usize, Vec<(ScalarAccess, u64)>)>;
+
+fn result_cfg_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
+    block.get_terminator().into_iter().flat_map(|terminator| {
+        // SAFETY: LLVM only accepts terminators here. The successor API
+        // avoids interpreting operands such as exception-handling tokens.
+        let count = unsafe { llvm_sys::core::LLVMGetNumSuccessors(terminator.as_value_ref()) };
+        (0..count).filter_map(move |index| {
+            // SAFETY: index is in LLVM's reported range. The block belongs
+            // to the same function and has the same context lifetime.
+            unsafe {
+                BasicBlock::new(llvm_sys::core::LLVMGetSuccessor(
+                    terminator.as_value_ref(),
+                    index,
+                ))
+            }
+        })
+    })
+}
+
+fn literal_successor(term: InstructionValue<'_>) -> Option<usize> {
+    use inkwell::values::BasicValueEnum;
+
+    if !matches!(
+        term.get_opcode(),
+        InstructionOpcode::Br | InstructionOpcode::Switch
+    ) {
+        return None;
+    }
+    let BasicValueEnum::IntValue(selector) = term.get_operand(0)?.value()? else {
+        return None;
+    };
+    if !selector.is_constant_int() {
+        return None;
+    }
+    if term.get_opcode() == InstructionOpcode::Br {
+        // LLVM lists the true successor first.
+        return Some(usize::from(selector.is_null()));
+    }
+    // Switch operands are (selector, default), then (literal, destination)
+    // pairs. LLVM interns integer constants, so identity works at any width.
+    for (index, case) in term.get_operands().step_by(2).enumerate().skip(1) {
+        if case?.value()? == selector {
+            return Some(index);
+        }
+    }
+    Some(0)
+}
+
+// Only measurement availability can ignore untaken edges. LLVM verification
+// and cleanup still need the structural CFG.
+fn measurement_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
+    let taken = block.get_terminator().and_then(literal_successor);
+    result_cfg_successors(block)
+        .enumerate()
+        .filter_map(move |(index, next)| taken.is_none_or(|arm| arm == index).then_some(next))
+}
+
+fn reachable_predecessors<'ctx, I: Iterator<Item = BasicBlock<'ctx>>>(
+    entry: BasicBlock<'ctx>,
+    successors: impl Fn(BasicBlock<'ctx>) -> I,
+) -> HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>> {
+    let mut predecessors = HashMap::<_, Vec<_>>::from([(entry, Vec::new())]);
+    let mut work = vec![entry];
+    while let Some(block) = work.pop() {
+        for successor in successors(block) {
+            let incoming = predecessors.entry(successor).or_insert_with(|| {
+                work.push(successor);
+                Vec::new()
+            });
+            incoming.push(block);
+        }
+    }
+    predecessors
+}
+
+pub fn remove_unreachable_scalar_result_calls(
+    module: &Module<'_>,
+    entry: FunctionValue<'_>,
+    flags: crate::aux::CapabilityFlags,
+) -> Result<bool, String> {
+    let mut removed = false;
+    if !flags.dynamic_result_management
+        && let Some(first) = entry.get_first_basic_block()
+        && first.get_next_basic_block().is_some()
+        && !allows_computed_static_result_ids(module, entry, false)
+    {
+        let reachable = reachable_predecessors(first, result_cfg_successors);
+        for block in entry.get_basic_blocks() {
+            if reachable.contains_key(&block) {
+                continue;
+            }
+            let calls: Vec<_> = block
+                .get_instructions()
+                .filter_map(|instruction| {
+                    let callee = CallSiteValue::try_from(instruction)
+                        .ok()?
+                        .get_called_fn_value()?;
+                    let op = ResultOp::from_name(callee.get_name().to_str().ok()?)?;
+                    op.result_operand()?;
+                    Some((instruction, op))
+                })
+                .collect();
+            for (instruction, op) in calls {
+                if op == ResultOp::Read {
+                    let value = inkwell::values::IntValue::try_from(instruction)
+                        .map_err(|()| "Expected integer result read")?;
+                    value.replace_all_uses_with(value.get_type().get_undef());
+                }
+                // Keep other calls available to normal lowering and its diagnostics.
+                instruction.erase_from_basic_block();
+                removed = true;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+// After lowering, handle_qtm_call also preserves unknown triple-underscore
+// declarations. Only the converter's runtime ABI has implicit guarantees.
+fn is_native_passthrough(name: &str, passthrough_calls: &BTreeSet<String>) -> bool {
+    if !name.starts_with("___") {
+        return passthrough_calls.contains(name);
+    }
+    !matches!(
+        name,
+        "___get_wasm_context"
+            | "___barrier"
+            | "___qalloc"
+            | "___qfree"
+            | "___reset"
+            | "___rxy"
+            | "___rz"
+            | "___rzz"
+            | "___lazy_measure"
+            | "___lazy_measure_leaked"
+            | "___read_future_bool"
+            | "___read_future_uint"
+            | "___dec_future_refcount"
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum NativeResultContract {
+    BeforeLocalCleanup,
+    AfterSharedCleanup,
+}
+
+pub fn validate_result_passthrough_calls(
+    module: &Module<'_>,
+    entry: FunctionValue<'_>,
+    passthrough_calls: &BTreeSet<String>,
+    contract: NativeResultContract,
+) -> Result<(), String> {
+    let loc = AttributeLoc::Function;
+    let (attribute, context) = match contract {
+        NativeResultContract::BeforeLocalCleanup => ("nounwind", "with local static results"),
+        NativeResultContract::AfterSharedCleanup => {
+            ("nocallback", "after shared static result cleanup")
+        }
+    };
+    let kind = Attribute::get_named_enum_kind_id(attribute);
+    let unchecked: HashSet<_> = module
+        .get_functions()
+        .filter(|function| {
+            function.count_basic_blocks() == 0
+                && function.get_enum_attribute(loc, kind).is_none()
+                // These tags identify calls lowered by a downstream adapter.
+                // That adapter is responsible for returning through the QIR entry.
+                && function.get_string_attribute(loc, "cudaq-fnid").is_none()
+                && function.get_string_attribute(loc, "wasm").is_none()
+                && function
+                    .get_name()
+                    .to_str()
+                    .is_ok_and(|name| is_native_passthrough(name, passthrough_calls))
+        })
+        .collect();
+    if unchecked.is_empty() {
+        return Ok(());
+    }
+    let mut work = vec![entry];
+    let mut visited = HashSet::new();
+    while let Some(function) = work.pop() {
+        if !visited.insert(function) {
+            continue;
+        }
+        let Some(first) = function.get_first_basic_block() else {
+            continue;
+        };
+        let reachable = reachable_predecessors(first, result_cfg_successors);
+        for block in function
+            .get_basic_blocks()
+            .into_iter()
+            .filter(|block| reachable.contains_key(block))
+        {
+            for instruction in block.get_instructions() {
+                let Ok(call) = CallSiteValue::try_from(instruction) else {
+                    continue;
+                };
+                // Only an entry musttail crosses the cleanup boundary. Calls
+                // inside its callee inherit that side of the boundary.
+                if function == entry {
+                    let after_cleanup =
+                        call.get_tail_call_kind() == LLVMTailCallKind::LLVMTailCallKindMustTail;
+                    if after_cleanup != matches!(contract, NativeResultContract::AfterSharedCleanup)
+                    {
+                        continue;
+                    }
+                }
+                if let Some(callee) = call.get_called_fn_value() {
+                    if unchecked.contains(&callee) && call.get_enum_attribute(loc, kind).is_none() {
+                        return Err(format!(
+                            "Pass-through function `{}` must be {attribute} {context}",
+                            callee.get_name().to_string_lossy()
+                        ));
+                    }
+                    if callee.get_first_basic_block().is_some() {
+                        work.push(callee);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cooper–Harvey–Kennedy immediate dominators, followed by a tree walk that
+/// makes each dominance query a range containment check.
+fn result_dominance_ranges(entry: BasicBlock<'_>) -> Option<HashMap<BasicBlock<'_>, Range<usize>>> {
+    let mut predecessors = HashMap::<_, Vec<_>>::new();
+    let mut visited = HashSet::new();
+    let mut order = Vec::new();
+    let mut work = vec![(entry, false)];
+    while let Some((block, finished)) = work.pop() {
+        if finished {
+            order.push(block);
+        } else if visited.insert(block) {
+            work.push((block, true));
+            for successor in measurement_successors(block) {
+                predecessors.entry(successor).or_default().push(block);
+                work.push((successor, false));
+            }
+        }
+    }
+    order.reverse();
+    let ranks: HashMap<_, _> = order
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(rank, block)| (block, rank))
+        .collect();
+    for incoming in predecessors.values_mut() {
+        // Merge later reverse-postorder predecessors first to avoid repeated
+        // walks of long, overlapping dominator chains at shared exits.
+        incoming.sort_unstable_by_key(|pred| std::cmp::Reverse(ranks.get(pred)));
+    }
+    let mut parents = HashMap::from([(entry, entry)]);
+    loop {
+        let mut changed = false;
+        for block in order.iter().copied().skip(1) {
+            let mut incoming = predecessors.get(&block)?.iter().copied();
+            let mut parent = incoming.find(|pred| parents.contains_key(pred))?;
+            for mut pred in incoming {
+                if !parents.contains_key(&pred) {
+                    continue;
+                }
+                // Walk up the two dominator chains in reverse postorder.
+                while pred != parent {
+                    if ranks.get(&pred)?.cmp(ranks.get(&parent)?).is_gt() {
+                        pred = *parents.get(&pred)?;
+                    } else {
+                        parent = *parents.get(&parent)?;
+                    }
+                }
+            }
+            changed |= parents.insert(block, parent) != Some(parent);
+        }
+        if !changed {
+            break;
+        }
+    }
+    parents.remove(&entry);
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for (block, parent) in parents {
+        children.entry(parent).or_default().push(block);
+    }
+    let mut ranges = HashMap::<_, Range<usize>>::new();
+    work.push((entry, false));
+    while let Some((block, finished)) = work.pop() {
+        let index = ranges.len();
+        if finished {
+            ranges.get_mut(&block)?.end = index;
+        } else {
+            ranges.insert(block, index..index);
+            work.push((block, true));
+            if let Some(children) = children.get(&block) {
+                work.extend(children.iter().map(|child| (*child, false)));
+            }
+        }
+    }
+    Some(ranges)
+}
+
+/// Each path to a read or output must first measure the same result ID.
+fn validate_entry_result_measurements<'ctx>(
+    entry: FunctionValue<'ctx>,
+    blocks: &ScalarCallsByBlock<'ctx>,
+) -> Result<(), String> {
+    let mut measurements = HashMap::<u64, HashSet<_>>::new();
+    let mut early_uses = HashMap::<u64, HashSet<_>>::new();
+    for (&block, (_, calls)) in blocks {
+        for &(access, id) in calls {
+            if access == ScalarAccess::Measure {
+                measurements.entry(id).or_default().insert(block);
+            } else if !measurements
+                .get(&id)
+                .is_some_and(|sites| sites.contains(&block))
+            {
+                early_uses.entry(id).or_default().insert(block);
+            }
+        }
+    }
+    let entry = entry.get_first_basic_block().ok_or("Missing entry block")?;
+    let mut dominance = None;
+    let mut uses_by_sites = HashMap::<Vec<_>, HashSet<_>>::new();
+    for (id, uses) in early_uses {
+        let sites = measurements.remove(&id).unwrap_or_default();
+        if sites.len() == 1
+            && let Some(site) = sites.iter().next()
+        {
+            if *site == entry {
+                if uses.contains(site) {
+                    return Err("Expected measurement handle".into());
+                }
+                continue;
+            }
+            let ranges = dominance
+                .get_or_insert_with(|| result_dominance_ranges(entry))
+                .as_ref()
+                .ok_or("Failed to compute result dominance")?;
+            let measurement_range = ranges.get(site);
+            if !uses.iter().any(|block| {
+                ranges.get(block).is_some_and(|use_range| {
+                    block == site
+                        || !measurement_range.is_some_and(|range| range.contains(&use_range.start))
+                })
+            }) {
+                continue;
+            }
+        }
+        // Results with the same measurement blocks have the same unmeasured
+        // paths, including results with no measurement blocks at all.
+        let mut sites: Vec<_> = sites.into_iter().collect();
+        sites.sort_unstable_by_key(BasicBlock::as_mut_ptr);
+        uses_by_sites.entry(sites).or_default().extend(uses);
+    }
+    validate_grouped_measurement_paths(entry, uses_by_sites.into_iter())
+}
+
+/// A conditional edge fixes the value of its SSA condition. Neither a
+/// constant (including undef) nor two edges to the same block give a guard.
+fn branch_guard<'ctx>(
+    from: BasicBlock<'ctx>,
+    to: BasicBlock<'ctx>,
+) -> Option<(InstructionValue<'ctx>, bool)> {
+    let branch = from.get_terminator()?;
+    if branch.get_opcode() != InstructionOpcode::Br {
+        return None;
+    }
+    let condition = branch.get_operand(0)?.value()?.as_instruction_value()?;
+    let mut successors = result_cfg_successors(from);
+    let yes = successors.next()?;
+    let no = successors.next()?;
+    (yes != no).then_some((condition, yes == to))
+}
+
+type Guard<'ctx> = (InstructionValue<'ctx>, bool);
+
+struct GuardedCfg<'ctx> {
+    entry: BasicBlock<'ctx>,
+    incoming: HashMap<BasicBlock<'ctx>, Vec<(BasicBlock<'ctx>, Option<Guard<'ctx>>)>>,
+    repeated: HashSet<InstructionValue<'ctx>>,
+}
+
+impl<'ctx> GuardedCfg<'ctx> {
+    fn from_predecessors(
+        entry: BasicBlock<'ctx>,
+        predecessors: HashMap<BasicBlock<'ctx>, Vec<BasicBlock<'ctx>>>,
+    ) -> Self {
+        let mut seen = HashSet::new();
+        let mut repeated = HashSet::new();
+        let mut incoming = HashMap::with_capacity(predecessors.len());
+        for (block, preds) in predecessors {
+            let mut edges = Vec::with_capacity(preds.len());
+            for pred in preds {
+                let guard = branch_guard(pred, block);
+                // Count each conditional branch once, on its true edge.
+                // Only another branch on the same SSA value can contradict it.
+                if let Some((condition, true)) = guard
+                    && !seen.insert(condition)
+                {
+                    repeated.insert(condition);
+                }
+                edges.push((pred, guard));
+            }
+            incoming.insert(block, edges);
+        }
+        Self {
+            entry,
+            incoming,
+            repeated,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum MeasurementCheck {
+    Measured,
+    Unmeasured,
+    Exhausted,
+}
+
+// Share proofs across results with the same measurement sites. Only split
+// an inconclusive group, so unrelated reads cannot spend each other's budget.
+fn has_unmeasured_path<'ctx>(
+    cfg: &GuardedCfg<'ctx>,
+    sites: &[BasicBlock<'ctx>],
+    uses: &HashSet<BasicBlock<'ctx>>,
+) -> bool {
+    match check_measurement_paths(cfg, sites, uses.iter().copied()) {
+        MeasurementCheck::Measured => false,
+        MeasurementCheck::Unmeasured => true,
+        MeasurementCheck::Exhausted => {
+            uses.len() == 1
+                || uses.iter().any(|&block| {
+                    check_measurement_paths(cfg, sites, std::iter::once(block))
+                        != MeasurementCheck::Measured
+                })
+        }
+    }
+}
+
+/// Intersect outer requirements first. If that loses information and exposes
+/// a path to entry, retry with the alternatives kept separate.
+fn check_measurement_paths<'ctx>(
+    cfg: &GuardedCfg<'ctx>,
+    sites: &[BasicBlock<'ctx>],
+    uses: impl Iterator<Item = BasicBlock<'ctx>> + Clone,
+) -> MeasurementCheck {
+    // Bound the extra search even when each diamond doubles the alternatives.
+    const REFINEMENT_BUDGET: usize = 65_536;
+    let mut merged = false;
+    let mut seen = HashMap::<_, Vec<Guard<'ctx>>>::new();
+    let result = walk_unmeasured_paths(
+        cfg,
+        sites,
+        uses.clone(),
+        usize::MAX,
+        |block, guard, outer| {
+            match seen.entry((block, guard)) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(outer.clone());
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let common = slot.get_mut();
+                    let old_len = common.len();
+                    common.retain(|fact| outer.contains(fact));
+                    if common.len() == old_len {
+                        return false;
+                    }
+                    merged = true;
+                    outer.clone_from(common);
+                }
+            }
+            true
+        },
+    );
+    if result != MeasurementCheck::Unmeasured || !merged {
+        return result;
+    }
+    drop(seen);
+    let mut alternatives = HashSet::new();
+    walk_unmeasured_paths(
+        cfg,
+        sites,
+        uses,
+        REFINEMENT_BUDGET,
+        |block, guard, outer| alternatives.insert((block, guard, outer.clone())),
+    )
+}
+
+fn walk_unmeasured_paths<'ctx>(
+    cfg: &GuardedCfg<'ctx>,
+    sites: &[BasicBlock<'ctx>],
+    uses: impl Iterator<Item = BasicBlock<'ctx>>,
+    mut budget: usize,
+    mut visit: impl FnMut(BasicBlock<'ctx>, Option<Guard<'ctx>>, &mut Vec<Guard<'ctx>>) -> bool,
+) -> MeasurementCheck {
+    let mut work: Vec<_> = uses.map(|block| (block, None, Vec::new())).collect();
+    while let Some((block, guard, mut outer)) = work.pop() {
+        if block == cfg.entry {
+            return MeasurementCheck::Unmeasured;
+        }
+        if !visit(block, guard, &mut outer) {
+            continue;
+        }
+        for &(pred, edge) in cfg.incoming.get(&block).into_iter().flatten() {
+            if sites
+                .binary_search_by_key(&pred.as_mut_ptr(), BasicBlock::as_mut_ptr)
+                .is_ok()
+            {
+                continue;
+            }
+            // Charge the edge and its facts before copying them.
+            let Some(remaining) = budget.checked_sub(outer.len().saturating_add(1)) else {
+                return MeasurementCheck::Exhausted;
+            };
+            budget = remaining;
+            // Crossing a definition can reach a different loop iteration.
+            // Let a still-live edge replace an expired inner guard.
+            let live_upstream = |(condition, _): &Guard<'ctx>| condition.get_parent() != Some(pred);
+            let upstream_guard = guard
+                .filter(live_upstream)
+                .or_else(|| edge.filter(live_upstream));
+            let mut required = outer.clone();
+            if let Some((condition, outcome)) = edge {
+                let opposite = (condition, !outcome);
+                if guard == Some(opposite) || required.contains(&opposite) {
+                    continue;
+                }
+                if upstream_guard != edge
+                    && cfg.repeated.contains(&condition)
+                    && !required.contains(&(condition, outcome))
+                {
+                    required.push((condition, outcome));
+                }
+            }
+            required.retain(live_upstream);
+            work.push((pred, upstream_guard, required));
+        }
+    }
+    MeasurementCheck::Measured
+}
+
+#[allow(
+    clippy::indexing_slicing,
+    reason = "all block indices address arrays sized to the same reachable CFG"
+)]
+fn validate_grouped_measurement_paths<'ctx>(
+    entry: BasicBlock<'ctx>,
+    groups: impl Iterator<Item = (Vec<BasicBlock<'ctx>>, HashSet<BasicBlock<'ctx>>)>,
+) -> Result<(), String> {
+    let mut groups = groups.peekable();
+    if groups.peek().is_none() {
+        return Ok(());
+    }
+
+    let function = entry.get_parent().ok_or("Missing parent of entry block")?;
+    let mut reachable = reachable_predecessors(entry, measurement_successors);
+    let blocks: Vec<_> = function
+        .get_basic_blocks()
+        .into_iter()
+        .filter(|block| reachable.contains_key(block))
+        .collect();
+    let indices: HashMap<_, _> = blocks
+        .iter()
+        .enumerate()
+        .map(|(index, &block)| (block, index))
+        .collect();
+    let entry_index = indices[&entry];
+    let predecessors: Vec<Vec<_>> = blocks
+        .into_iter()
+        .map(|block| reachable[&block].iter().map(|pred| indices[pred]).collect())
+        .collect();
+
+    let mut pending = vec![0; predecessors.len()];
+    let mut unexplored = vec![u64::MAX; predecessors.len()];
+    let mut work = Vec::new();
+    let enqueue = |block, mask, pending: &mut [u64], work: &mut Vec<usize>| {
+        let queued = &mut pending[block];
+        if *queued == 0 {
+            work.push(block);
+        }
+        *queued |= mask;
+    };
+    // A word tracks unmeasured paths for a batch of site groups. Bits stop
+    // propagating at a measurement or after they have visited a block.
+    let mut guarded_cfg = None;
+    let mut batch = Vec::new();
+    while groups.peek().is_some() {
+        unexplored.fill(u64::MAX);
+        batch.clear();
+        for (bit, (sites, uses)) in (0..u64::BITS).zip(groups.by_ref()) {
+            let mask = 1_u64.rotate_left(bit);
+            for site in &sites {
+                if let Some(&index) = indices.get(site) {
+                    unexplored[index] &= !mask;
+                }
+            }
+            for use_block in &uses {
+                let Some(&index) = indices.get(use_block) else {
+                    continue;
+                };
+                if index == entry_index {
+                    return Err("Expected measurement handle".into());
+                }
+                // Start before the use block so a later measurement in that
+                // block cannot satisfy the use.
+                for &predecessor in &predecessors[index] {
+                    enqueue(predecessor, mask, &mut pending, &mut work);
+                }
+            }
+            batch.push((sites, uses));
+        }
+        while let Some(block) = work.pop() {
+            let mask = std::mem::take(&mut pending[block]) & unexplored[block];
+            if mask == 0 {
+                continue;
+            }
+            if block == entry_index {
+                // Only groups that reached the entry need a guard-aware walk.
+                let cfg = guarded_cfg.get_or_insert_with(|| {
+                    GuardedCfg::from_predecessors(entry, std::mem::take(&mut reachable))
+                });
+                for (bit, (sites, uses)) in (0..u64::BITS).zip(&batch) {
+                    if mask & 1_u64.rotate_left(bit) != 0 && has_unmeasured_path(cfg, sites, uses) {
+                        return Err("Expected measurement handle".into());
+                    }
+                }
+            }
+            unexplored[block] &= !mask;
+            for &predecessor in &predecessors[block] {
+                enqueue(predecessor, mask, &mut pending, &mut work);
+            }
+        }
+    }
+    Ok(())
+}
+
+enum EntryResultLowering<'ctx> {
+    Ssa(Option<HashMap<BasicBlock<'ctx>, usize>>),
+    Slots,
+    ValidateSlots,
+}
+
+/// A complete straight-line scan proves measurement availability even when
+/// pending futures require slots. SSA lowering follows this execution order.
+fn entry_result_lowering<'ctx>(
+    entry: FunctionValue<'ctx>,
+    blocks: &ScalarCallsByBlock<'ctx>,
+) -> EntryResultLowering<'ctx> {
+    use inkwell::values::Operand;
+
+    if blocks.is_empty() {
+        return EntryResultLowering::Ssa(None);
+    }
+    let mut pending = HashMap::new();
+    let mut overwritten = false;
+    let mut lexical_order = true;
+    let mut seen_result_blocks = 0_usize;
+    let mut block_order = HashMap::new();
+    let mut next = entry.get_first_basic_block();
+    while let Some(block) = next {
+        if block_order.insert(block, block_order.len()).is_some() {
+            break;
+        }
+        if let Some((lexical_index, calls)) = blocks.get(&block) {
+            // Original calls are lowered in block-list order. Only blocks
+            // with result operations can change the order of the SSA cache.
+            lexical_order &= *lexical_index == seen_result_blocks;
+            seen_result_blocks = seen_result_blocks.saturating_add(1);
+            for &(access, id) in calls {
+                match access {
+                    ScalarAccess::Measure => {
+                        overwritten |= pending.insert(id, true) == Some(true);
+                    }
+                    ScalarAccess::Read => {
+                        let Some(future) = pending.get_mut(&id) else {
+                            return EntryResultLowering::ValidateSlots;
+                        };
+                        *future = false;
+                    }
+                }
+            }
+        }
+        let Some(terminator) = block.get_terminator() else {
+            return EntryResultLowering::ValidateSlots;
+        };
+        let opcode = terminator.get_opcode();
+        if opcode == InstructionOpcode::Return {
+            if seen_result_blocks != blocks.len() {
+                return EntryResultLowering::ValidateSlots;
+            }
+            return if !overwritten && !pending.values().any(|pending| *pending) {
+                EntryResultLowering::Ssa((!lexical_order).then_some(block_order))
+            } else {
+                EntryResultLowering::Slots
+            };
+        }
+        if opcode != InstructionOpcode::Br {
+            return EntryResultLowering::ValidateSlots;
+        }
+        // A br's first operand is a block only for an unconditional branch.
+        next = terminator.get_operand(0).and_then(Operand::block);
+    }
+    EntryResultLowering::ValidateSlots
+}
+
+pub struct LocalResultSlots<'ctx> {
+    table: PointerValue<'ctx>,
+    ty: inkwell::types::ArrayType<'ctx>,
+    ids: Vec<u64>,
+}
+
+// At most 4 KiB of result slots on the supported 64-bit targets.
+const STACK_RESULT_SLOTS: u32 = 256;
+
+fn allocate_local_result_table<'ctx>(
+    ctx: &'ctx Context,
+    module: &Module<'ctx>,
+    builder: &Builder<'ctx>,
+    size: inkwell::values::IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let ptr = ctx.ptr_type(AddressSpace::default());
+    let ty = ptr.fn_type(&[ctx.i64_type().into()], false);
+    let allocate = module.add_function(
+        "qir_qis.allocate_static_results",
+        ty,
+        Some(Linkage::Private),
+    );
+    let b = ctx.create_builder();
+    let entry = ctx.append_basic_block(allocate, "entry");
+    let failure = ctx.append_basic_block(allocate, "failure");
+    let success = ctx.append_basic_block(allocate, "success");
+    b.position_at_end(entry);
+    let heap = get_or_create_function(module, "heap_alloc", ty);
+    let size_arg = allocate.get_first_param().ok_or("Missing table size")?;
+    let table = b
+        .build_call(heap, &[size_arg.into()], "table")
+        .map_err(|e| e.to_string())?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("Missing result table pointer")?
+        .into_pointer_value();
+    let failed = b
+        .build_is_null(table, "failed")
+        .map_err(|e| e.to_string())?;
+    b.build_conditional_branch(failed, failure, success)
+        .map_err(|e| e.to_string())?;
+    b.position_at_end(failure);
+    b.build_call(
+        report_allocation_failure(ctx, module),
+        &[ptr.const_null().into()],
+        "",
+    )
+    .map_err(|e| e.to_string())?;
+    b.build_unreachable().map_err(|e| e.to_string())?;
+    b.position_at_end(success);
+    b.build_return(Some(&table)).map_err(|e| e.to_string())?;
+    Ok(builder
+        .build_call(allocate, &[size.into()], "static_results")
+        .map_err(|e| e.to_string())?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("Missing result table pointer")?
+        .into_pointer_value())
+}
+
+impl<'ctx> LocalResultSlots<'ctx> {
+    pub fn slot(
+        &self,
+        ctx: &'ctx Context,
+        builder: &Builder<'ctx>,
+        result: PointerValue<'ctx>,
+    ) -> Result<PointerValue<'ctx>, String> {
+        let id = crate::convert::get_result_index(result)?;
+        let index = self
+            .ids
+            .binary_search(&id)
+            .map_err(|_insertion_index| "Missing local result slot")?;
+        let index = u64::try_from(index).map_err(|e| e.to_string())?;
+        let i64_type = ctx.i64_type();
+        // SAFETY: the index is within the allocated table.
+        unsafe {
+            builder.build_gep(
+                self.ty,
+                self.table,
+                &[i64_type.const_zero(), i64_type.const_int(index, false)],
+                "result_slot",
+            )
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep result table selection, allocation and matching cleanup together"
+)]
 pub fn initialize_static_results<'ctx>(
     ctx: &'ctx Context,
     module: &Module<'ctx>,
     entry: FunctionValue<'ctx>,
-    dynamic: bool,
-) -> Result<(), String> {
-    if !uses_static_results(module, entry, dynamic) {
-        return Ok(());
+    flags: crate::aux::CapabilityFlags,
+    original_calls: &mut [(FunctionValue<'ctx>, InstructionValue<'ctx>)],
+) -> Result<Option<LocalResultSlots<'ctx>>, String> {
+    if flags.dynamic_result_management {
+        return Ok(None);
     }
-    let count = u32::try_from(get_required_num_results(entry)?).map_err(|e| e.to_string())?;
+    let mut count = u32::try_from(get_required_num_results(entry)?).map_err(|e| e.to_string())?;
+    let local_ids = if allows_computed_static_result_ids(module, entry, false) {
+        None
+    } else {
+        let mut blocks = HashMap::new();
+        for block in entry.get_basic_blocks() {
+            let calls = entry_scalar_result_calls(block)?;
+            if !calls.is_empty() {
+                blocks.insert(block, (blocks.len(), calls));
+            }
+        }
+        match entry_result_lowering(entry, &blocks) {
+            EntryResultLowering::Ssa(order) => {
+                if let Some(order) = order
+                    && let Some(calls) = original_calls
+                        .chunk_by_mut(|(left, _), (right, _)| left == right)
+                        .find(|calls| {
+                            calls
+                                .first()
+                                .is_some_and(|(function, _)| *function == entry)
+                        })
+                {
+                    // Keep instruction order within each block and keep dead calls
+                    // for their usual lowering diagnostics.
+                    calls.sort_by_key(|(_, call)| {
+                        call.get_parent()
+                            .and_then(|block| order.get(&block).copied())
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+                return Ok(None);
+            }
+            EntryResultLowering::Slots => {}
+            EntryResultLowering::ValidateSlots => {
+                validate_entry_result_measurements(entry, &blocks)?;
+            }
+        }
+        // Entry-only scalar results belong to the invocation, even when
+        // other resources (such as static qubits) use shared storage.
+        let mut ids: Vec<_> = blocks
+            .into_values()
+            .flat_map(|(_, calls)| calls.into_iter().map(|(_, id)| id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        count = u32::try_from(ids.len()).map_err(|e| e.to_string())?;
+        Some(ids)
+    };
     let ty = get_dynamic_result_slot_type(ctx).array_type(count);
-    let table = module.add_global(ty, None, STATIC_RESULTS);
-    table.set_linkage(Linkage::Private);
-    table.set_initializer(&ty.const_zero());
+    let size = ty
+        .size_of()
+        .ok_or("Static result table must have a sized LLVM type")?;
+    let heap_backed = local_ids.is_some() && count > STACK_RESULT_SLOTS;
     let b = ctx.create_builder();
+    let ptr = ctx.ptr_type(AddressSpace::default());
     let first = entry
         .get_first_basic_block()
-        .and_then(inkwell::basic_block::BasicBlock::get_first_instruction)
-        .ok_or("Missing entry instructions")?;
-    let initialize = module.add_function(
-        "qir_qis.init_static_results",
-        ctx.void_type().fn_type(&[], false),
-        Some(Linkage::Private),
-    );
-    b.position_at_end(ctx.append_basic_block(initialize, "entry"));
+        .and_then(|block| {
+            block
+                .get_instructions()
+                .find(|instruction| instruction.get_opcode() != InstructionOpcode::Phi)
+        })
+        .ok_or("Missing non-PHI entry instruction")?;
+    let table = if local_ids.is_some() {
+        b.position_before(&first);
+        if heap_backed {
+            allocate_local_result_table(ctx, module, &b, size)?
+        } else {
+            b.build_alloca(ty, "static_results")
+                .map_err(|e| e.to_string())?
+        }
+    } else {
+        let global = module.add_global(ty, None, STATIC_RESULTS);
+        global.set_linkage(Linkage::Private);
+        global.set_initializer(&ty.const_zero());
+        global.as_pointer_value()
+    };
+    // Keep the empty table for static-ID bounds checks, but no lifecycle calls
+    // are needed. In particular, do not split a musttail call from its return.
+    if count == 0 {
+        return Ok(None);
+    }
+    let initialize = local_ids.is_none().then(|| {
+        module.add_function(
+            "qir_qis.init_static_results",
+            ctx.void_type().fn_type(&[], false),
+            Some(Linkage::Private),
+        )
+    });
+    if let Some(initialize) = initialize {
+        b.position_at_end(ctx.append_basic_block(initialize, "entry"));
+    }
     // An aggregate zero store expands into hundreds of thousands of scalar
     // stores in downstream -O0 codegen at the static-result resource limit.
-    b.build_memset(
-        table.as_pointer_value(),
-        1,
-        ctx.i8_type().const_zero(),
-        ty.size_of()
-            .ok_or("Static result table must have a sized LLVM type")?,
-    )
-    .map_err(|e| e.to_string())?;
-    b.build_return(None).map_err(|e| e.to_string())?;
-    b.position_before(&first);
-    b.build_call(initialize, &[], "")
+    b.build_memset(table, 1, ctx.i8_type().const_zero(), size)
         .map_err(|e| e.to_string())?;
-    // One shared table permits result operations in helpers without changing their ABI.
+    if let Some(initialize) = initialize {
+        b.build_return(None).map_err(|e| e.to_string())?;
+        b.position_before(&first);
+        b.build_call(initialize, &[], "")
+            .map_err(|e| e.to_string())?;
+    }
+    // Shared storage for result arrays and helper operations keeps their ABI.
     let cleanup = module.add_function(
         "qir_qis.clear_static_results",
-        ctx.void_type().fn_type(&[], false),
+        if local_ids.is_some() {
+            ctx.void_type().fn_type(&[ptr.into()], false)
+        } else {
+            ctx.void_type().fn_type(&[], false)
+        },
         Some(Linkage::Private),
     );
     b.position_at_end(ctx.append_basic_block(cleanup, "entry"));
+    let cleanup_table = cleanup
+        .get_first_param()
+        .map_or(table, |param| param.into_pointer_value());
     build_dynamic_array_loop(
         ctx,
         cleanup,
@@ -1449,12 +2393,7 @@ pub fn initialize_static_results<'ctx>(
         ctx.i64_type().const_int(u64::from(count), false),
         |b, i| {
             let slot = unsafe {
-                b.build_gep(
-                    ty,
-                    table.as_pointer_value(),
-                    &[ctx.i64_type().const_zero(), i],
-                    "slot",
-                )
+                b.build_gep(ty, cleanup_table, &[ctx.i64_type().const_zero(), i], "slot")
             }
             .map_err(|e| e.to_string())?;
             b.build_call(ensure_result_slot_clear(ctx, module), &[slot.into()], "")
@@ -1462,17 +2401,100 @@ pub fn initialize_static_results<'ctx>(
             Ok(())
         },
     )?;
+    if heap_backed {
+        let free = get_or_create_function(
+            module,
+            "heap_free",
+            ctx.void_type().fn_type(&[ptr.into()], false),
+        );
+        b.build_call(free, &[cleanup_table.into()], "")
+            .map_err(|e| e.to_string())?;
+    }
     b.build_return(None).map_err(|e| e.to_string())?;
+    let cleanup_arg = local_ids.as_ref().map(|_| table.into());
+    insert_static_result_cleanup(module, entry, &b, cleanup, cleanup_arg.as_slice())?;
+    Ok(local_ids.map(|ids| LocalResultSlots { table, ty, ids }))
+}
+
+fn insert_static_result_cleanup<'ctx>(
+    module: &Module<'ctx>,
+    entry: FunctionValue<'ctx>,
+    b: &Builder<'ctx>,
+    cleanup: FunctionValue<'ctx>,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<(), String> {
+    let mut result_users = None;
     for bb in entry.get_basic_blocks() {
         if let Some(ret) = bb
             .get_terminator()
             .filter(|i| i.get_opcode() == inkwell::values::InstructionOpcode::Return)
         {
-            b.position_before(&ret);
-            b.build_call(cleanup, &[], "").map_err(|e| e.to_string())?;
+            // A result-free tail callee cannot observe the slots, so cleanup
+            // can precede the call without breaking musttail/ret adjacency.
+            let musttail = ret.get_previous_instruction().and_then(|instruction| {
+                let instruction =
+                    if instruction.get_opcode() == inkwell::values::InstructionOpcode::BitCast {
+                        instruction.get_previous_instruction()?
+                    } else {
+                        instruction
+                    };
+                let call = CallSiteValue::try_from(instruction).ok()?;
+                (call.get_tail_call_kind() == LLVMTailCallKind::LLVMTailCallKindMustTail)
+                    .then_some((instruction, call))
+            });
+            let exit = if let Some((instruction, call)) = musttail {
+                let callee =
+                    direct_callee(call).ok_or("Function call target must be a direct function")?;
+                if result_users
+                    .get_or_insert_with(|| functions_reaching_result_calls(module))
+                    .contains(&callee)
+                {
+                    return Err(
+                        "Entry-point musttail calls are unsupported when the callee can use static results"
+                            .into(),
+                    );
+                }
+                instruction
+            } else {
+                ret
+            };
+            b.position_before(&exit);
+            b.build_call(cleanup, args, "").map_err(|e| e.to_string())?;
         }
     }
     Ok(())
+}
+
+fn functions_reaching_result_calls<'ctx>(module: &Module<'ctx>) -> HashSet<FunctionValue<'ctx>> {
+    let mut callers = HashMap::<_, Vec<_>>::new();
+    for caller in module.get_functions() {
+        let Some(first) = caller.get_first_basic_block() else {
+            continue;
+        };
+        for block in reachable_predecessors(first, result_cfg_successors).into_keys() {
+            for instruction in block.get_instructions() {
+                if let Ok(call) = CallSiteValue::try_from(instruction)
+                    && let Some(callee) = direct_callee(call)
+                {
+                    callers.entry(callee).or_default().push(caller);
+                }
+            }
+        }
+    }
+    // Walk back through reachable calls once, even when the entry has many tail exits.
+    let mut work: Vec<_> = ResultOp::ALL
+        .into_iter()
+        .filter_map(|(name, _)| module.get_function(name))
+        .collect();
+    let mut users = HashSet::new();
+    while let Some(callee) = work.pop() {
+        if users.insert(callee)
+            && let Some(callers) = callers.get(&callee)
+        {
+            work.extend(callers.iter().copied());
+        }
+    }
+    users
 }
 
 pub fn result_slot_pointer<'ctx>(

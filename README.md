@@ -12,7 +12,7 @@ A compiler that validates and translates [QIR (Quantum Intermediate Representati
 - **Python & Rust API**: Use as a Rust library or Python package
 - **CLI Tool**: Command-line interface for quick compilation
 
-See [qtm-qir-reference.md](https://github.com/quantinuum/qir-qis/blob/main/qtm-qir-reference.md) for details on supported QIR features and their mapping to Quantinuum QIS.
+See the [Quantinuum QIR reference](https://github.com/quantinuum/qir-qis/blob/main/qtm-qir-reference.md) for supported QIR features, their mapping to Quantinuum QIS, and runtime requirements.
 
 ## Installation
 

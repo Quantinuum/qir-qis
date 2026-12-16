@@ -1,6 +1,6 @@
 ---
 source: src/convert.rs
-assertion_line: 1977
+assertion_line: 3014
 expression: qis_text.to_string()
 ---
 ; ModuleID = 'qis_module'
@@ -26,7 +26,7 @@ continue_alloc.i:                                 ; preds = %entry
   %is_fail.i.1.i = icmp eq i64 %qalloc.i.1.i, -1
   %qubit_ptr.i.1.i = inttoptr i64 %qalloc.i.1.i to ptr
   %spec.select.i.1.i = select i1 %is_fail.i.1.i, ptr null, ptr %qubit_ptr.i.1.i
-  br i1 %is_fail.i.1.i, label %loop_body.i.i, label %alloc_ok
+  br i1 %is_fail.i.1.i, label %loop_body.i.i, label %qir_qis.result_read.exit26
 
 loop_body.i.i:                                    ; preds = %continue_alloc.i, %entry
   %qubits.sroa.2.0 = phi ptr [ undef, %entry ], [ %spec.select.i.1.i, %continue_alloc.i ]
@@ -41,14 +41,14 @@ body.i.i.i:                                       ; preds = %loop_body.i.i
 qir_qis.qubit_release.exit.i.i:                   ; preds = %body.i.i.i, %loop_body.i.i
   %is_null.i.i.i.1 = icmp eq ptr %qubits.sroa.2.0, null
   %or.cond = or i1 %is_fail.i.i, %is_null.i.i.i.1
-  br i1 %or.cond, label %done, label %body.i.i.i.1
+  br i1 %or.cond, label %clear.i.1.i, label %body.i.i.i.1
 
 body.i.i.i.1:                                     ; preds = %qir_qis.qubit_release.exit.i.i
   %qubit_int.i.i.i.1 = ptrtoint ptr %qubits.sroa.2.0 to i64
   tail call void @___qfree(i64 %qubit_int.i.i.i.1)
-  br label %done
+  br label %clear.i.1.i
 
-alloc_ok:                                         ; preds = %continue_alloc.i
+qir_qis.result_read.exit26:                       ; preds = %continue_alloc.i
   tail call void @___rxy(i64 %qalloc.i.i, double 0x3FF921FB54442D18, double 0xBFF921FB54442D18)
   tail call void @___rz(i64 %qalloc.i.i, double 0x400921FB54442D18)
   tail call void @___rxy(i64 %qalloc.i.1.i, double 0xBFF921FB54442D18, double 0x3FF921FB54442D18)
@@ -57,31 +57,33 @@ alloc_ok:                                         ; preds = %continue_alloc.i
   tail call void @___rxy(i64 %qalloc.i.1.i, double 0x3FF921FB54442D18, double 0x400921FB54442D18)
   tail call void @___rz(i64 %qalloc.i.1.i, double 0xBFF921FB54442D18)
   %meas = tail call i64 @___lazy_measure(i64 %qalloc.i.i)
-  %meas2 = tail call i64 @___lazy_measure(i64 %qalloc.i.1.i)
-  %bool = tail call i1 @___read_future_bool(i64 %meas)
+  %meas3 = tail call i64 @___lazy_measure(i64 %qalloc.i.1.i)
+  %bool.i = tail call i1 @___read_future_bool(i64 %meas)
   tail call void @___dec_future_refcount(i64 %meas)
-  tail call void @print_bool(ptr nonnull @res_acheck0, i64 19, i1 %bool)
-  %bool3 = tail call i1 @___read_future_bool(i64 %meas2)
-  tail call void @___dec_future_refcount(i64 %meas2)
-  tail call void @print_bool(ptr nonnull @res_acheck1, i64 19, i1 %bool3)
+  tail call void @print_bool(ptr nonnull @res_acheck0, i64 19, i1 %bool.i)
+  %bool.i25 = tail call i1 @___read_future_bool(i64 %meas3)
+  tail call void @___dec_future_refcount(i64 %meas3)
+  tail call void @print_bool(ptr nonnull @res_acheck1, i64 19, i1 %bool.i25)
   %is_null.i.i = icmp eq i64 %qalloc.i.i, 0
   br i1 %is_null.i.i, label %qir_qis.qubit_release.exit.i, label %body.i.i
 
-body.i.i:                                         ; preds = %alloc_ok
+body.i.i:                                         ; preds = %qir_qis.result_read.exit26
   tail call void @___qfree(i64 %qalloc.i.i)
   br label %qir_qis.qubit_release.exit.i
 
-qir_qis.qubit_release.exit.i:                     ; preds = %body.i.i, %alloc_ok
+qir_qis.qubit_release.exit.i:                     ; preds = %body.i.i, %qir_qis.result_read.exit26
   %is_null.i.i.1 = icmp eq i64 %qalloc.i.1.i, 0
-  br i1 %is_null.i.i.1, label %done, label %body.i.i.1
+  br i1 %is_null.i.i.1, label %clear.i.1.i, label %body.i.i.1
 
 body.i.i.1:                                       ; preds = %qir_qis.qubit_release.exit.i
   tail call void @___qfree(i64 %qalloc.i.1.i)
-  br label %done
+  br label %clear.i.1.i
 
-done:                                             ; preds = %body.i.i.1, %qir_qis.qubit_release.exit.i, %body.i.i.i.1, %qir_qis.qubit_release.exit.i.i
+clear.i.1.i:                                      ; preds = %body.i.i.1, %qir_qis.qubit_release.exit.i, %body.i.i.i.1, %qir_qis.qubit_release.exit.i.i
   ret i64 0
 }
+
+declare void @___dec_future_refcount(i64) local_unnamed_addr
 
 declare i64 @___qalloc() local_unnamed_addr
 
@@ -90,8 +92,6 @@ declare void @___qfree(i64) local_unnamed_addr
 declare i64 @___lazy_measure(i64) local_unnamed_addr
 
 declare i1 @___read_future_bool(i64) local_unnamed_addr
-
-declare void @___dec_future_refcount(i64) local_unnamed_addr
 
 declare void @print_bool(ptr, i64, i1) local_unnamed_addr
 
