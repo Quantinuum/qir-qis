@@ -1278,7 +1278,10 @@ mod aux {
         capability_errors
     }
 
-    type CachedResult<'ctx> = (BasicValueEnum<'ctx>, Option<BasicValueEnum<'ctx>>);
+    struct CachedResult<'ctx> {
+        future: BasicValueEnum<'ctx>,
+        value: Option<BasicValueEnum<'ctx>>,
+    }
 
     struct ResultSsaCache<'ctx> {
         declared_count: usize,
@@ -1299,7 +1302,13 @@ mod aux {
             future: BasicValueEnum<'ctx>,
         ) -> Result<(), String> {
             let index = checked_result_index(result_id, self.declared_count)?;
-            self.measurements.insert(index, (future, None));
+            self.measurements.insert(
+                index,
+                CachedResult {
+                    future,
+                    value: None,
+                },
+            );
             Ok(())
         }
 
@@ -1309,17 +1318,6 @@ mod aux {
                 .get_mut(&index)
                 .ok_or_else(|| "Expected measurement handle".to_string())
         }
-    }
-
-    #[test]
-    fn ssa_cache_stores_only_measured_ids() {
-        let ctx = Context::create();
-        let mut cache = ResultSsaCache::new(65_535);
-        assert_eq!(cache.measurements.capacity(), 0);
-        cache
-            .record_measurement(65_534, ctx.i64_type().const_zero().into())
-            .expect("the highest in-bounds result ID should be accepted");
-        assert_eq!(cache.measurements.len(), 1);
     }
 
     // SAFETY: `ProcessCallArgs` is created and consumed synchronously within a single
@@ -2007,8 +2005,8 @@ mod aux {
             );
         };
 
-        let (future, cached) = result_ssa.measurement_mut(get_result_index(result_ptr)?)?;
-        if let Some(value) = *cached {
+        let result = result_ssa.measurement_mut(get_result_index(result_ptr)?)?;
+        if let Some(value) = result.value {
             return Ok(value);
         }
         let read_func = get_or_create_function(
@@ -2019,7 +2017,7 @@ mod aux {
         let value = call_basic_value(
             builder,
             read_func,
-            &[(*future).into()],
+            &[result.future.into()],
             "bool",
             "Failed to build call for read_future_bool",
             "Failed to get basic value from read_future_bool call",
@@ -2030,9 +2028,9 @@ mod aux {
             ctx.void_type().fn_type(&[ctx.i64_type().into()], false),
         );
         builder
-            .build_call(dec_func, &[(*future).into()], "")
+            .build_call(dec_func, &[result.future.into()], "")
             .map_err(|e| format!("Failed to build call for dec_future_refcount: {e}"))?;
-        *cached = Some(value);
+        result.value = Some(value);
         Ok(value)
     }
 
@@ -3267,7 +3265,18 @@ mod aux {
 
     #[cfg(test)]
     mod tests {
-        use super::format_grouped_module_flag_error;
+        use super::{ResultSsaCache, format_grouped_module_flag_error};
+        use inkwell::context::Context;
+
+        #[test]
+        fn ssa_cache_stores_only_measured_ids() {
+            let ctx = Context::create();
+            let mut cache = ResultSsaCache::new(65_535);
+            assert_eq!(cache.measurements.capacity(), 0);
+            let recorded = cache.record_measurement(65_534, ctx.i64_type().const_zero().into());
+            assert_eq!(recorded, Ok(()));
+            assert_eq!(cache.measurements.len(), 1);
+        }
 
         #[test]
         fn test_format_grouped_module_flag_error_returns_none_for_empty_flag_names() {

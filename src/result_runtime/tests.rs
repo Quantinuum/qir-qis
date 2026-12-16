@@ -178,6 +178,16 @@ extern "C" fn print_array(tag: *const u8, len: u64, array: *const BoolArray) {
 }
 
 fn qir(body: &str, helpers: &str, dynamic: bool, arrays: bool) -> String {
+    qir_with_result_count(body, helpers, dynamic, arrays, 2)
+}
+
+fn qir_with_result_count(
+    body: &str,
+    helpers: &str,
+    dynamic: bool,
+    arrays: bool,
+    result_count: u32,
+) -> String {
     format!(
         r#"
 @tag = private constant [4 x i8] c"out\00"
@@ -193,7 +203,7 @@ declare void @__quantum__rt__result_array_record_output(i64, ptr, ptr)
 declare void @__quantum__rt__result_record_output(ptr, ptr)
 declare i1 @__quantum__rt__read_result(ptr)
 declare void @__quantum__qis__mz__body(ptr, ptr) #1
-attributes #0 = {{ "entry_point" "qir_profiles"="adaptive_profile" "output_labeling_schema"="schema_id" "required_num_qubits"="2" "required_num_results"="2" }}
+attributes #0 = {{ "entry_point" "qir_profiles"="adaptive_profile" "output_labeling_schema"="schema_id" "required_num_qubits"="2" "required_num_results"="{result_count}" }}
 attributes #1 = {{ "irreversible" }}
 !llvm.module.flags = !{{!0, !1, !2, !3, !4, !5, !6}}
 !0 = !{{i32 1, !"qir_major_version", i32 2}}
@@ -1259,6 +1269,8 @@ fn branching_static_result_entries_preserve_wasm_and_cudaq_calls() {
         let ll = qir(
             r"entry:
   call void @__quantum__qis__mz__body(ptr null, ptr null)
+  br label %read
+read:
   %cond = call i1 @__quantum__rt__read_result(ptr null)
   br i1 %cond, label %then, label %done
 then:
@@ -1270,6 +1282,7 @@ done:
             false,
             false,
         );
+        assert!(entry_uses_result_slots(&ll));
         let bc = qir_ll_to_bc(&ll).unwrap();
         validate_qir(&bc, None).unwrap();
         for level in [0, 2] {
@@ -2782,15 +2795,16 @@ measure:
             .unwrap();
         }
         body.push_str("  br label %done\ndone:\n  ret i64 0");
-        let ll = qir(&body, "", false, false).replace(
-            r#""required_num_results"="2""#,
-            &format!(r#""required_num_results"="{count}""#),
-        );
+        let ll = qir_with_result_count(&body, "", false, false, count);
 
         assert!(!entry_uses_result_slots(&ll));
         for level in [0, 2] {
             let rt = execute(&ll, level, None, 0);
-            let calls = if take_branch { count } else { 1 };
+            let calls = if take_branch {
+                usize::try_from(count).unwrap()
+            } else {
+                1
+            };
             assert_eq!((rt.reads, rt.decrements, rt.allocated), (calls, calls, 0));
         }
     }
@@ -2838,7 +2852,7 @@ join:
 fn adjacent_static_result_pairs_accept_high_sparse_ids() {
     let count = crate::MAX_STATIC_RESULTS;
     let fixture = |id| {
-        qir(
+        qir_with_result_count(
             &format!(
                 r"entry:
   call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr inttoptr (i64 {id} to ptr))
@@ -2852,10 +2866,7 @@ zero:
             "",
             false,
             false,
-        )
-        .replace(
-            r#""required_num_results"="2""#,
-            &format!(r#""required_num_results"="{count}""#),
+            count,
         )
     };
     let ll = fixture(count - 1);
