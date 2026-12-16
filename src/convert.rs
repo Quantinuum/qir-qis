@@ -3014,6 +3014,7 @@ entry:
             // Base profile tests
             #[case("tests/data/base_native_only.ll")]
             #[case("tests/data/base.ll")]
+            #[case("tests/data/base-16.ll")]
             #[case("tests/data/base_array.ll")]
             #[case("tests/data/barrier.ll")]
             #[case("tests/data/barrier_multi.ll")]

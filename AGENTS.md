@@ -35,6 +35,13 @@ Rule of thumb:
 - boundary or invariant change -> property test where practical
 - parser or contract expansion -> consider a fuzz target or fuzz-target extension
 
+## End-to-end fixtures
+
+- For new end-to-end behavior, add a standalone `.ll` program under `tests/data/` where practical. The Make targets discover files by path and skip generated `.qis.ll` files.
+- Register the fixture in the relevant regression tests. Assert expected outputs when they are deterministic.
+- Keep rejection cases in `bad/`. Document why a valid fixture is compile-only and check that `make allcompile` still includes it.
+- When fixtures, translation behavior, or fixture discovery change, run `make allcompile` and `make allsim`. Confirm each affected fixture appears in the expected runs. Fix failures without excluding the failing inputs.
+
 ## Preferred testing style
 
 - Prefer narrow regression tests over broad incidental churn.
