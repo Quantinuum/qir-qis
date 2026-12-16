@@ -175,6 +175,7 @@ for more details.
 ```llvm
 declare void @__quantum__rt__initialize(i8*)
 declare i1 @__quantum__rt__read_result(%Result* readonly)
+declare void @__quantum__rt__write_result(i1 %value, %Result* %result)
 
 ; Output Recording Functions
 declare void @__quantum__rt__tuple_record_output(i64, i8*)
@@ -185,34 +186,16 @@ declare void @__quantum__rt__int_record_output(i64, i8*)
 declare void @__quantum__rt__double_record_output(double, i8*)
 ```
 
+Use `__quantum__rt__write_result` to initialize or overwrite a static or dynamically allocated result.
+If you emit this call, include `!{i32 1, !"writable_results", i1 true}` in `!llvm.module.flags`.
+
 ### Static Results
 
 Static result IDs must be in `[0, required_num_results)`. Encode them as `inttoptr (i64 N to ptr)` or use `null` for zero.
 
 With `arrays=true`, static result IDs may be loaded from arrays, extracted from aggregates, or selected using `select` or `phi`. Pass the result ID itself, not the address of the array element. Helpers may receive static result IDs without enabling arrays.
 
-Initialize each result with a measurement or a classical write on every control-flow path leading to a read or output.
-
-### Writable Results
-
-The [Writable Measurement Results extension](https://github.com/qir-alliance/qir-spec/blob/b1dd5bef0c4e0a6b987c86e67291ca9848b2ae7c/specification/profiles/Adaptive_Profile.md#bullet-12-writable-measurement-results)
-lets a program initialize or overwrite a result with a classical Boolean.
-Include `!{i32 1, !"writable_results", i1 true}` in `!llvm.module.flags` to use
-the following call. Omitting the flag or setting it to `i1 false` disables writes.
-
-```llvm
-declare void @__quantum__rt__write_result(i1 %value, ptr %result_id)
-```
-
-Pass the result ID or allocated handle as the second argument. For an array,
-load the element first. Static ID bounds and the `arrays` and
-`dynamic_result_management` requirements still apply.
-
-Reads and outputs use the last value written or measured on the executed path.
-Overwriting an unread measurement releases its future without waiting for it.
-For example, [this conditional measurement](tests/data/writable_conditional.ll)
-writes a default before the branch so the result is defined even when the
-measurement is skipped.
+Measure or write each result on every control-flow path leading to a read or output.
 
 ### Dynamic Allocation and Arrays
 
