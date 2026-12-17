@@ -35,6 +35,9 @@ fn build_result_index_fixture(data: &[u8]) -> String {
             "cyclic_backing_output",
             "mismatched_read",
             "mismatched_allocate",
+            "write_read_record",
+            "overwrite_read_record",
+            "mismatched_write",
         ],
     );
 
@@ -56,11 +59,26 @@ fn build_result_index_fixture(data: &[u8]) -> String {
         5 => "  %r = inttoptr i128 18446744073709551616 to ptr".to_string(),
         _ => "  %r = select i1 false, ptr null, ptr undef".to_string(),
     };
-    let mut body = vec![
-        "  %q0 = inttoptr i64 1 to %Qubit*".to_string(),
-        id,
-        "  call void @__quantum__qis__mz__body(%Qubit* %q0, %Result* %r)".to_string(),
-    ];
+    let mut body = vec!["  %q0 = inttoptr i64 1 to %Qubit*".to_string(), id];
+    if mode != "write_read_record" {
+        body.push("  call void @__quantum__qis__mz__body(%Qubit* %q0, %Result* %r)".to_string());
+    }
+    let writable = if mode.contains("write") {
+        declarations.push("declare void @__quantum__rt__write_result(i1, %Result*)");
+        let args = if mode == "mismatched_write" {
+            pick(
+                data,
+                &mut cursor,
+                &["i8 1, ptr %r", "i1 false", "ptr %r, i1 true"],
+            )
+        } else {
+            pick(data, &mut cursor, &["i1 true, ptr %r", "i1 false, ptr %r"])
+        };
+        body.push(format!("  call void @__quantum__rt__write_result({args})"));
+        pick(data, &mut cursor, &["i1 true", "i1 false", "i32 1"])
+    } else {
+        "i1 false"
+    };
 
     if mode.contains("read") {
         declarations.push("declare i1 @__quantum__rt__read_result(%Result*)");
@@ -158,12 +176,13 @@ entry:
 
 attributes #0 = {{ "entry_point" "qir_profiles"="base_profile" "output_labeling_schema"="schema_id" "required_num_qubits"="{required_num_qubits}" "required_num_results"="{required_num_results}" }}
 
-!llvm.module.flags = !{{!0, !1, !2, !3, !4}}
+!llvm.module.flags = !{{!0, !1, !2, !3, !4, !5}}
 !0 = !{{i32 1, !"qir_major_version", i32 {qir_major}}}
 !1 = !{{i32 7, !"qir_minor_version", i32 0}}
 !2 = !{{i32 1, !"dynamic_qubit_management", i1 false}}
 !3 = !{{i32 1, !"dynamic_result_management", i1 {dynamic}}}
 !4 = !{{i32 1, !"arrays", i1 true}}
+!5 = !{{i32 1, !"writable_results", {writable}}}
 "#,
         declarations.join("\n"),
         body.join("\n")

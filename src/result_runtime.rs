@@ -43,6 +43,7 @@ pub enum ResultOp {
     ArrayRelease,
     ArrayOutput,
     Read,
+    Write,
     Output,
     Measure,
     MeasureAlias,
@@ -52,11 +53,12 @@ pub enum ResultOp {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScalarAccess {
     Measure,
+    Write,
     Read,
 }
 
 impl ResultOp {
-    const ALL: [(&str, Self); 10] = [
+    const ALL: [(&str, Self); 11] = [
         ("__quantum__rt__result_allocate", Self::Allocate),
         ("__quantum__rt__result_release", Self::Release),
         ("__quantum__rt__result_array_allocate", Self::ArrayAllocate),
@@ -66,6 +68,7 @@ impl ResultOp {
             Self::ArrayOutput,
         ),
         ("__quantum__rt__read_result", Self::Read),
+        ("__quantum__rt__write_result", Self::Write),
         ("__quantum__rt__result_record_output", Self::Output),
         ("__quantum__qis__mz__body", Self::Measure),
         ("__quantum__qis__m__body", Self::MeasureAlias),
@@ -90,6 +93,9 @@ impl ResultOp {
                 .void_type()
                 .fn_type(&[ctx.i64_type().into(), ptr.into()], false),
             Self::Read => ctx.bool_type().fn_type(&[ptr.into()], false),
+            Self::Write => ctx
+                .void_type()
+                .fn_type(&[ctx.bool_type().into(), ptr.into()], false),
             Self::Output | Self::Measure | Self::MeasureAlias | Self::MeasureReset => {
                 ctx.void_type().fn_type(&[ptr.into(), ptr.into()], false)
             }
@@ -102,6 +108,7 @@ impl ResultOp {
         flags: crate::aux::CapabilityFlags,
     ) -> Option<String> {
         let requirement = match self {
+            Self::Write if !flags.writable_results => "`writable_results=true`",
             Self::ArrayOutput if !flags.arrays => "`arrays=true`",
             Self::ArrayAllocate | Self::ArrayRelease
                 if !flags.arrays || !flags.dynamic_result_management =>
@@ -117,6 +124,7 @@ impl ResultOp {
             | Self::ArrayRelease
             | Self::ArrayOutput
             | Self::Read
+            | Self::Write
             | Self::Output
             | Self::Measure
             | Self::MeasureAlias
@@ -128,6 +136,7 @@ impl ResultOp {
     pub(crate) const fn scalar_access(self) -> Option<(ScalarAccess, u32)> {
         match self {
             Self::Read | Self::Output => Some((ScalarAccess::Read, 0)),
+            Self::Write => Some((ScalarAccess::Write, 1)),
             Self::Measure | Self::MeasureAlias | Self::MeasureReset => {
                 Some((ScalarAccess::Measure, 1))
             }
@@ -152,6 +161,7 @@ impl ResultOp {
             | Self::ArrayAllocate
             | Self::ArrayRelease
             | Self::Read
+            | Self::Write
             | Self::Measure
             | Self::MeasureAlias
             | Self::MeasureReset => None,
@@ -268,7 +278,7 @@ fn remove_effect_attributes(count: u32, mut remove: impl FnMut(AttributeLoc, u32
     }
 }
 
-/// Result reads cache state and measurements release old futures. Their callers
+/// Result reads cache state and overwrites release old futures. Their callers
 /// must not retain the input QIR's narrower memory or progress promises.
 pub fn clear_result_effect_attributes(
     ctx: &Context,
@@ -835,13 +845,11 @@ fn get_dynamic_result_slot_ptrs<'ctx>(
 fn build_dynamic_result_pending_return<'ctx>(
     ctx: &'ctx Context,
     module: &Module<'ctx>,
-    builder: &inkwell::builder::Builder<'ctx>,
-    future_ptr: PointerValue<'ctx>,
-    cached_ptr: PointerValue<'ctx>,
-    state_ptr: PointerValue<'ctx>,
+    builder: &Builder<'ctx>,
+    fields: &DynamicResultSlotPtrs<'ctx>,
 ) {
     let future = builder
-        .build_load(ctx.i64_type(), future_ptr, "future")
+        .build_load(ctx.i64_type(), fields.future, "future")
         .expect("load future");
     let read_fn = get_or_create_function(
         module,
@@ -857,15 +865,41 @@ fn build_dynamic_result_pending_return<'ctx>(
         .build_call(read_fn, &[future.into()], "bool")
         .expect("read future");
     let bool_val = match bool_call.try_as_basic_value() {
-        inkwell::values::ValueKind::Basic(bv) => bv,
+        inkwell::values::ValueKind::Basic(bv) => bv.into_int_value(),
         inkwell::values::ValueKind::Instruction(_) => unreachable!(),
     };
     let _ = builder.build_call(dec_fn, &[future.into()], "");
-    let _ = builder.build_store(cached_ptr, bool_val);
-    let _ = builder.build_store(state_ptr, ctx.i8_type().const_int(2, false));
+    store_cached_result(ctx, builder, fields, bool_val);
+    builder.build_return(Some(&bool_val)).expect("ret pending");
+}
+
+fn store_cached_result<'ctx>(
+    ctx: &'ctx Context,
+    builder: &Builder<'ctx>,
+    fields: &DynamicResultSlotPtrs<'ctx>,
+    value: inkwell::values::IntValue<'ctx>,
+) {
     builder
-        .build_return(Some(&bool_val.into_int_value()))
-        .expect("ret pending");
+        .build_store(fields.cached, value)
+        .expect("store result value");
+    builder
+        .build_store(fields.state, ctx.i8_type().const_int(2, false))
+        .expect("mark result cached");
+}
+
+pub fn write_result_slot<'ctx>(
+    ctx: &'ctx Context,
+    module: &Module<'ctx>,
+    builder: &Builder<'ctx>,
+    slot: PointerValue<'ctx>,
+    value: inkwell::values::IntValue<'ctx>,
+) {
+    // Drop an unread future without resolving it. Even false is an initialized result.
+    builder
+        .build_call(ensure_result_slot_clear(ctx, module), &[slot.into()], "")
+        .expect("clear previous result");
+    let fields = get_dynamic_result_slot_ptrs(builder, get_dynamic_result_slot_type(ctx), slot);
+    store_cached_result(ctx, builder, &fields, value);
 }
 
 fn clear_dynamic_result_slot<'ctx>(
@@ -1005,14 +1039,7 @@ pub fn ensure_dynamic_result_read<'ctx>(
         .expect("branch");
 
     builder.position_at_end(pending);
-    build_dynamic_result_pending_return(
-        ctx,
-        module,
-        &builder,
-        slot_ptrs.future,
-        slot_ptrs.cached,
-        slot_ptrs.state,
-    );
+    build_dynamic_result_pending_return(ctx, module, &builder, &slot_ptrs);
 
     builder.position_at_end(cached);
     let cached_val = builder
@@ -1559,7 +1586,7 @@ fn literal_successor(term: InstructionValue<'_>) -> Option<usize> {
     Some(0)
 }
 
-// Only measurement availability can ignore untaken edges. LLVM verification
+// Only result availability can ignore untaken edges. LLVM verification
 // and cleanup still need the structural CFG.
 fn measurement_successors(block: BasicBlock<'_>) -> impl Iterator<Item = BasicBlock<'_>> {
     let taken = block.get_terminator().and_then(literal_successor);
@@ -1813,18 +1840,19 @@ fn result_dominance_ranges(entry: BasicBlock<'_>) -> Option<HashMap<BasicBlock<'
     Some(ranges)
 }
 
-/// Each path to a read or output must first measure the same result ID.
-fn validate_entry_result_measurements<'ctx>(
+/// Each path to a read or output must first measure or write the same result ID.
+/// Both operations stop the backward search for an uninitialized path.
+fn validate_entry_result_definitions<'ctx>(
     entry: FunctionValue<'ctx>,
     blocks: &ScalarCallsByBlock<'ctx>,
 ) -> Result<(), String> {
-    let mut measurements = HashMap::<u64, HashSet<_>>::new();
+    let mut definitions = HashMap::<u64, HashSet<_>>::new();
     let mut early_uses = HashMap::<u64, HashSet<_>>::new();
     for (&block, (_, calls)) in blocks {
         for &LiteralResultCall { access, id, .. } in calls {
-            if access == ScalarAccess::Measure {
-                measurements.entry(id).or_default().insert(block);
-            } else if !measurements
+            if access != ScalarAccess::Read {
+                definitions.entry(id).or_default().insert(block);
+            } else if !definitions
                 .get(&id)
                 .is_some_and(|sites| sites.contains(&block))
             {
@@ -1836,7 +1864,7 @@ fn validate_entry_result_measurements<'ctx>(
     let mut dominance = None;
     let mut uses_by_sites = HashMap::<Vec<_>, HashSet<_>>::new();
     for (id, uses) in early_uses {
-        let sites = measurements.remove(&id).unwrap_or_default();
+        let sites = definitions.remove(&id).unwrap_or_default();
         if sites.len() == 1
             && let Some(site) = sites.iter().next()
         {
@@ -1850,18 +1878,17 @@ fn validate_entry_result_measurements<'ctx>(
                 .get_or_insert_with(|| result_dominance_ranges(entry))
                 .as_ref()
                 .ok_or("Failed to compute result dominance")?;
-            let measurement_range = ranges.get(site);
+            let definition_range = ranges.get(site);
             if !uses.iter().any(|block| {
                 ranges.get(block).is_some_and(|use_range| {
                     block == site
-                        || !measurement_range.is_some_and(|range| range.contains(&use_range.start))
+                        || !definition_range.is_some_and(|range| range.contains(&use_range.start))
                 })
             }) {
                 continue;
             }
         }
-        // Results with the same measurement blocks have the same unmeasured
-        // paths, including results with no measurement blocks at all.
+        // Results defined in the same blocks share the same uninitialized paths.
         let mut sites: Vec<_> = sites.into_iter().collect();
         sites.sort_unstable_by_key(BasicBlock::as_mut_ptr);
         uses_by_sites.entry(sites).or_default().extend(uses);
@@ -1932,7 +1959,7 @@ enum MeasurementCheck {
     Exhausted,
 }
 
-// Share proofs across results with the same measurement sites. Only split
+// Share proofs across results with the same definitions. Only split
 // an inconclusive group, so unrelated reads cannot spend each other's budget.
 fn has_unmeasured_path<'ctx>(
     cfg: &GuardedCfg<'ctx>,
@@ -2095,8 +2122,8 @@ fn validate_grouped_measurement_paths<'ctx>(
         }
         *queued |= mask;
     };
-    // A word tracks unmeasured paths for a batch of site groups. Bits stop
-    // propagating at a measurement or after they have visited a block.
+    // A word tracks uninitialized paths for a batch of site groups. Bits stop
+    // propagating at a definition or after they have visited a block.
     let mut guarded_cfg = None;
     let mut batch = Vec::new();
     while groups.peek().is_some() {
@@ -2116,7 +2143,7 @@ fn validate_grouped_measurement_paths<'ctx>(
                 if index == entry_index {
                     return Err("Expected measurement handle".into());
                 }
-                // Start before the use block so a later measurement in that
+                // Start before the use block so a later definition in that
                 // block cannot satisfy the use.
                 for &predecessor in &predecessors[index] {
                     enqueue(predecessor, mask, &mut pending, &mut work);
@@ -2155,17 +2182,17 @@ enum EntryResultLowering<'ctx> {
     ValidateSlots,
 }
 
-/// Each measurement is consumed in its own block before any intervening call or branch.
+/// Each definition is consumed in its own block before any intervening call or branch.
 fn all_result_calls_are_adjacent_pairs(blocks: &ScalarCallsByBlock<'_>) -> bool {
     blocks.values().all(|(_, calls)| {
         calls.chunks(2).all(|pair| {
-            let [measure, read] = pair else {
+            let [definition, read] = pair else {
                 return false;
             };
-            measure.access == ScalarAccess::Measure
+            definition.access != ScalarAccess::Read
                 && read.access == ScalarAccess::Read
-                && measure.id == read.id
-                && measure.instruction.get_next_instruction() == Some(read.instruction)
+                && definition.id == read.id
+                && definition.instruction.get_next_instruction() == Some(read.instruction)
         })
     })
 }
@@ -2184,7 +2211,7 @@ fn entry_result_lowering<'ctx>(
     }
 }
 
-/// A complete straight-line scan proves measurement availability even when
+/// A complete straight-line scan proves result availability even when
 /// pending futures require slots. SSA lowering follows this execution order.
 fn straight_line_result_lowering<'ctx>(
     entry: FunctionValue<'ctx>,
@@ -2212,8 +2239,11 @@ fn straight_line_result_lowering<'ctx>(
             seen_result_blocks = seen_result_blocks.saturating_add(1);
             for &LiteralResultCall { access, id, .. } in calls {
                 match access {
-                    ScalarAccess::Measure => {
-                        overwritten |= pending.insert(id, true) == Some(true);
+                    ScalarAccess::Measure | ScalarAccess::Write => {
+                        // Only measurements create futures. Either definition can
+                        // replace a pending one, which needs slot cleanup.
+                        overwritten |=
+                            pending.insert(id, access == ScalarAccess::Measure) == Some(true);
                     }
                     ScalarAccess::Read => {
                         let Some(future) = pending.get_mut(&id) else {
@@ -2386,7 +2416,7 @@ pub fn initialize_static_results<'ctx>(
             }
             EntryResultLowering::Slots => {}
             EntryResultLowering::ValidateSlots => {
-                validate_entry_result_measurements(entry, &blocks)?;
+                validate_entry_result_definitions(entry, &blocks)?;
             }
         }
         // Entry-only scalar results belong to the invocation, even when
@@ -2649,7 +2679,7 @@ fn ensure_static_result_lookup<'ctx>(
         ),
         StaticLookup::Local(access) => {
             let name = match access {
-                ScalarAccess::Measure => "qir_qis.local_static_result_slot",
+                ScalarAccess::Measure | ScalarAccess::Write => "qir_qis.local_static_result_slot",
                 ScalarAccess::Read => "qir_qis.measured_static_result_slot",
             };
             (name, ptr.fn_type(&[ptr.into(), ptr.into()], false))
@@ -2702,7 +2732,7 @@ fn ensure_static_result_lookup<'ctx>(
     let slot = unsafe { b.build_gep(ty, table, &[ctx.i64_type().const_zero(), id], "slot") }
         .map_err(|e| e.to_string())?;
     if matches!(lookup, StaticLookup::Local(ScalarAccess::Read)) {
-        // With a computed ID, only the runtime slot identifies which measurement a read needs.
+        // With a computed ID, only the runtime slot tells us whether the result was initialized.
         let state = b
             .build_load(ctx.i8_type(), slot, "state")
             .map_err(|e| e.to_string())?

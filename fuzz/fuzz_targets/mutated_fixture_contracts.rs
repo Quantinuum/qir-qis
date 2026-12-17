@@ -18,6 +18,10 @@ const FIXTURES: &[&str] = &[
     include_str!("../../tests/data/dynamic_result_mixed_array_output.ll"),
     include_str!("../../tests/data/static_result_array.ll"),
     include_str!("../../tests/data/dynamic_result_lifetimes.ll"),
+    include_str!("../../tests/data/writable_scalar.ll"),
+    include_str!("../../tests/data/writable_conditional.ll"),
+    include_str!("../../tests/data/writable_static_id.ll"),
+    include_str!("../../tests/data/writable_dynamic_array.ll"),
 ];
 const PROFILE_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz_";
 const SCHEMA_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz_";
@@ -112,6 +116,7 @@ fn collect_spans(text: &str) -> Vec<SpanSpec> {
         "dynamic_qubit_management",
         "dynamic_result_management",
         "arrays",
+        "writable_results",
     ] {
         if let Some(range) = find_boolean_module_flag_value_span(text, flag_name)
             .or_else(|| find_boolean_attr_value_span(text, flag_name))
