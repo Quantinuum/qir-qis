@@ -500,7 +500,7 @@ declare void @___dec_future_refcount(i64) memory(none) nofree nosync willreturn"
     // Direct translation accepts these existing runtime declarations; public QIR
     // validation intentionally keeps its narrower external-function policy.
     for level in 0..=3 {
-        let rt = execute_inner(&ll, level, None, 1, false, false);
+        let rt = execute_inner(&ll, level, None, 1, false, false, |_| {});
         assert_eq!(
             (rt.reads, rt.decrements, rt.allocated, rt.freed),
             (1, 1, 1, 1)
@@ -537,7 +537,15 @@ fn fixture_lowering_has_expected_storage_without_snapshotting_entire_modules() {
 }
 
 fn execute(ll: &str, optimization: u32, fail_after: Option<usize>, expected_exit: u64) -> Runtime {
-    execute_inner(ll, optimization, fail_after, expected_exit, true, false)
+    execute_inner(
+        ll,
+        optimization,
+        fail_after,
+        expected_exit,
+        true,
+        false,
+        |_| {},
+    )
 }
 
 fn test_target(optimization: u32) -> &'static str {
@@ -555,6 +563,7 @@ fn execute_inner(
     expected_exit: u64,
     validate: bool,
     reenter_on_release: bool,
+    inspect: impl FnOnce(&Module<'_>),
 ) -> Runtime {
     let _guard = JIT_LOCK
         .lock()
@@ -578,6 +587,7 @@ fn execute_inner(
     let buffer = MemoryBuffer::create_from_memory_range_copy(&compiled, "qis");
     let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
     module.verify().expect("LLVM-verifiable translation");
+    inspect(&module);
     Target::initialize_native(&InitializationConfig::default()).unwrap();
     let engine = module
         .create_jit_execution_engine(OptimizationLevel::None)
@@ -775,14 +785,93 @@ fn writable_results_preserve_ssa_and_reject_missing_definitions() {
         &ctx,
     )
     .unwrap();
-    assert!(module.get_function("qir_qis.result_clear").is_none());
+    assert_no_result_slots(&module);
     assert!(module.get_function("___read_future_bool").is_none());
-    assert!(module.get_global(super::STATIC_RESULTS).is_none());
     let missing_default = WRITABLE_CONDITIONAL.replace(
         "call void @__quantum__rt__write_result(i1 true, ptr null)",
         "",
     );
     assert_measurement_proof_fails(&missing_default);
+}
+
+fn writable_branch(take_then: bool, then_body: &str, else_body: &str, join: &str) -> String {
+    // Use a measured guard so the optimizer cannot fold away the untaken path.
+    let guard = u64::from(take_then);
+    writable_qir(
+        &format!(
+            "entry:
+  call void @__quantum__qis__mz__body(ptr inttoptr (i64 {guard} to ptr), ptr inttoptr (i64 1 to ptr))
+  %cond = call i1 @__quantum__rt__read_result(ptr inttoptr (i64 1 to ptr))
+  br i1 %cond, label %then, label %else
+then:
+  {then_body}
+  br label %join
+else:
+  {else_body}
+  br label %join
+join:
+  {join}
+  %exit = zext i1 %value to i64
+  ret i64 %exit"
+        ),
+        "declare void @__quantum__rt__bool_record_output(i1, ptr)",
+    )
+}
+
+#[test]
+fn writable_results_require_a_definition_on_each_path_to_a_join() {
+    let write = "call void @__quantum__rt__write_result(i1 false, ptr null)";
+    let join = "%value = call i1 @__quantum__rt__read_result(ptr null)
+  call void @__quantum__rt__result_record_output(ptr null, ptr @tag)";
+    for (otherwise, measures) in [
+        (
+            "call void @__quantum__rt__write_result(i1 true, ptr null)",
+            false,
+        ),
+        (
+            "call void @__quantum__qis__mz__body(ptr inttoptr (i64 1 to ptr), ptr null)",
+            true,
+        ),
+    ] {
+        for take_then in [false, true] {
+            let ll = writable_branch(take_then, write, otherwise, join);
+            let futures = 1 + usize::from(measures && !take_then);
+            for level in [0, 2] {
+                let rt = execute(&ll, level, None, u64::from(!take_then));
+                assert_eq!(rt.outputs, [("USER:RESULT:out".into(), vec![!take_then])]);
+                assert_eq!((rt.reads, rt.decrements), (futures, futures));
+            }
+        }
+    }
+    assert_measurement_proof_fails(&writable_branch(false, write, "", join));
+}
+
+#[test]
+fn adjacent_writable_result_pairs_across_a_branch_avoid_slots() {
+    for take_then in [false, true] {
+        let ll = writable_branch(
+            take_then,
+            "call void @__quantum__rt__write_result(i1 false, ptr null)
+  %a = call i1 @__quantum__rt__read_result(ptr null)",
+            "call void @__quantum__rt__write_result(i1 true, ptr null)
+  %b = call i1 @__quantum__rt__read_result(ptr null)",
+            "%value = phi i1 [ %a, %then ], [ %b, %else ]
+  call void @__quantum__rt__bool_record_output(i1 %value, ptr @tag)",
+        );
+        for level in [0, 2] {
+            let rt = execute_inner(
+                &ll,
+                level,
+                None,
+                u64::from(!take_then),
+                true,
+                false,
+                assert_no_result_slots,
+            );
+            assert_eq!(rt.outputs, [("USER:BOOL:out".into(), vec![!take_then])]);
+            assert_eq!((rt.reads, rt.decrements), (1, 1));
+        }
+    }
 }
 
 #[test]
@@ -916,7 +1005,7 @@ declare void @__quantum__rt__qubit_release(ptr)",
         .into_iter()
         .flat_map(|ll| [0, 2].map(|level| (ll, level)))
     {
-        let rt = execute_inner(ll, level, None, 0, true, true);
+        let rt = execute_inner(ll, level, None, 0, true, true, |_| {});
         assert_eq!(
             rt.outputs,
             vec![
@@ -952,20 +1041,31 @@ skip:
     let module = Module::parse_bitcode_from_buffer(&buffer, &ctx).unwrap();
     module.verify().unwrap();
     assert!(module.get_global(super::STATIC_RESULTS).is_none());
-    let entry = module.get_function("___user_qir_entry").unwrap();
     assert!(
-        entry
-            .get_first_basic_block()
-            .unwrap()
-            .get_instructions()
-            .any(|instruction| {
-                instruction.get_opcode() == inkwell::values::InstructionOpcode::Alloca
-                    && instruction
-                        .get_name()
-                        .is_some_and(|name| name.to_bytes() == b"static_results")
-            }),
+        has_local_result_table(&module),
         "expected stack-backed result slots in the static-qubit entry"
     );
+}
+
+fn assert_no_result_slots(module: &Module<'_>) {
+    assert!(module.get_function("qir_qis.result_clear").is_none());
+    assert!(module.get_global(super::STATIC_RESULTS).is_none());
+    assert!(!has_local_result_table(module));
+}
+
+fn has_local_result_table(module: &Module<'_>) -> bool {
+    module
+        .get_function("___user_qir_entry")
+        .unwrap()
+        .get_first_basic_block()
+        .unwrap()
+        .get_instructions()
+        .any(|instruction| {
+            instruction.get_opcode() == inkwell::values::InstructionOpcode::Alloca
+                && instruction
+                    .get_name()
+                    .is_some_and(|name| name.to_bytes() == b"static_results")
+        })
 }
 
 fn unread_static_measurements(count: u32, musttail: bool) -> String {
@@ -1591,7 +1691,7 @@ entry:
         for level in [0, 2] {
             // Direct translation accepts zero-qubit entries; validate_qir
             // requires dynamic qubit management for them.
-            let rt = execute_inner(&ll, level, None, 0, dynamic_qubits, false);
+            let rt = execute_inner(&ll, level, None, 0, dynamic_qubits, false, |_| {});
             assert_eq!((rt.reads, rt.decrements, rt.allocated), (0, 0, 0));
         }
     }
