@@ -7212,7 +7212,7 @@ attributes #0 = { "entry_point" "qir_profiles"="adaptive_profile" "output_labeli
     }
 
     #[test]
-    fn result_allocation_requires_dynamic_results_during_lowering() {
+    fn test_result_allocation_requires_dynamic_results_during_lowering() {
         let name = "__quantum__rt__result_allocate";
         assert_eq!(
             crate::aux::result_capability_error(name, crate::aux::CapabilityFlags::default()),
