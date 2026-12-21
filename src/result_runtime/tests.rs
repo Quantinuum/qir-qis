@@ -1852,6 +1852,49 @@ done:
     assert_eq!(successors.first().unwrap().get_name().to_bytes(), b"done");
 }
 
+#[test]
+fn branch_guards_report_the_taken_condition_value() {
+    let ctx = Context::create();
+    let module = ctx
+        .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            b"define void @test(i1 %input) {
+entry:
+  %condition = xor i1 %input, true
+  br i1 %condition, label %yes, label %no
+yes:
+  br label %same
+no:
+  br label %same
+same:
+  br i1 %condition, label %done, label %done
+done:
+  ret void
+}",
+            "branch_guards",
+        ))
+        .unwrap();
+    module.verify().unwrap();
+    let blocks = module.get_function("test").unwrap().get_basic_blocks();
+    let block = |name: &[u8]| {
+        *blocks
+            .iter()
+            .find(|block| block.get_name().to_bytes() == name)
+            .unwrap()
+    };
+    let entry = block(b"entry");
+    let condition = entry.get_first_instruction().unwrap();
+    assert_eq!(
+        super::branch_guard(entry, block(b"yes")),
+        Some((condition, true))
+    );
+    assert_eq!(
+        super::branch_guard(entry, block(b"no")),
+        Some((condition, false))
+    );
+    assert_eq!(super::branch_guard(block(b"same"), block(b"done")), None);
+    assert_eq!(super::branch_guard(block(b"yes"), block(b"same")), None);
+}
+
 #[rstest::rstest]
 #[case(false)]
 #[case(true)]
