@@ -41,7 +41,7 @@ const RESULT_TAG: &str = "USER";
 
 // Compile-time perfect hash set for O(1) reserved name lookup.
 // Using phf::Set provides constant-time lookup without runtime overhead.
-// See is_reserved_passthrough_name() below for usage.
+// See validate_passthrough_name() below for usage.
 pub(crate) static RESERVED_PASSTHROUGH_EXACT_NAMES: phf::Set<&'static str> = phf_set! {
     "qmain",
     "setup",
@@ -64,10 +64,16 @@ pub(crate) static RESERVED_PASSTHROUGH_EXACT_NAMES: phf::Set<&'static str> = phf
     "random_advance",
 };
 
-pub(crate) fn is_reserved_passthrough_name(name: &str) -> bool {
-    RESERVED_PASSTHROUGH_EXACT_NAMES.contains(name)
+pub(crate) fn validate_passthrough_name(name: &str) -> Result<(), String> {
+    if RESERVED_PASSTHROUGH_EXACT_NAMES.contains(name)
         || name.starts_with("qir_qis.")
         || name.starts_with("res_")
+    {
+        return Err(format!(
+            "Pass-through function `{name}` uses a reserved converter output name"
+        ));
+    }
+    Ok(())
 }
 
 /// Validate that a static qubit ID is within the module's zero-based range.
@@ -1571,12 +1577,7 @@ pub(crate) fn native_qir_to_qis_call<'a>(
                 return Ok(());
             }
             if passthrough_calls.contains(fn_name) {
-                if is_reserved_passthrough_name(fn_name) {
-                    return Err(format!(
-                        "Pass-through function `{fn_name}` uses a reserved converter output name"
-                    ));
-                }
-                return Ok(());
+                return validate_passthrough_name(fn_name);
             }
             let defined_fn_name = defined_fn.get_name().to_str().unwrap_or("unknown");
             log::error!("Unsupported function call: {fn_name} in function {defined_fn_name}");
@@ -1842,12 +1843,17 @@ merge:
     }
 
     #[test]
-    fn test_get_index_null_pointer() {
+    fn test_get_index_literal_pointers() {
         let context = Context::create();
         let null_ptr = context
             .ptr_type(inkwell::AddressSpace::from(0))
             .const_null();
         assert_eq!(get_index(null_ptr), Ok(0));
+        let nonzero = context
+            .i64_type()
+            .const_int(42, false)
+            .const_to_pointer(null_ptr.get_type());
+        assert_eq!(get_index(nonzero), Ok(42));
     }
 
     #[test]

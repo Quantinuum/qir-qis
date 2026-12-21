@@ -50,9 +50,8 @@ mod aux {
             convert_globals, create_reset_call, extract_label_from_tag, get_or_create_function,
             get_required_num_qubits, get_required_num_qubits_strict, get_required_num_results,
             get_result_index, get_static_qubit_index, get_string_label,
-            is_reserved_passthrough_name, lower_tuple_or_array_output, parse_gep,
-            record_classical_output, replace_rxy_call, replace_rz_call, replace_rzz_call,
-            resolve_output_tag,
+            lower_tuple_or_array_output, parse_gep, record_classical_output, replace_rxy_call,
+            replace_rz_call, replace_rzz_call, resolve_output_tag,
         },
         decode_llvm_bytes,
         result_runtime::{
@@ -1385,9 +1384,14 @@ mod aux {
 
         for &(function, instr) in original_calls {
             let call = CallSiteValue::try_from(instr).map_err(|()| "Expected original call")?;
-            let fn_name = call
+            let callee = call
                 .get_called_fn_value()
-                .and_then(|f| f.get_name().to_str().ok().map(ToOwned::to_owned))
+                .ok_or("Function call must have a name and matching signature")?;
+            let fn_name = callee
+                .get_name()
+                .to_str()
+                .ok()
+                .map(ToOwned::to_owned)
                 .ok_or("Function call must have a name and matching signature")?;
             if function != entry_fn && ResultOp::from_name(&fn_name).is_none() {
                 crate::convert::native_qir_to_qis_call(
@@ -1431,102 +1435,81 @@ mod aux {
                     local_result_slot,
                     result_ssa: result_ssa.as_mut().map(std::ptr::from_mut),
                 };
-                process_call_instruction(&args)?;
+                process_call_instruction(&args, callee)?;
             }
         }
         Ok(())
     }
 
-    fn process_call_instruction(args: &ProcessCallArgs<'_>) -> Result<(), String> {
+    fn process_call_instruction(
+        args: &ProcessCallArgs<'_>,
+        f: FunctionValue<'_>,
+    ) -> Result<(), String> {
         if let Some(error) = result_capability_error(&args.fn_name, args.capability_flags) {
             return Err(error);
         }
-        let call = CallSiteValue::try_from(args.instr)
-            .map_err(|()| "Instruction is not a call site".to_string())?;
-        if let Some(f) = call.get_called_fn_value() {
-            let passthrough_calls = passthrough_calls_ref(args);
-            let is_passthrough = passthrough_calls.contains(args.fn_name.as_str());
-            let is_ir_defined = f.count_basic_blocks() > 0;
-            match args.fn_name.as_str() {
-                name if name.starts_with("__quantum__qis__") => {
-                    if matches!(try_handle_qis_call(args)?, BuiltinCallHandling::Handled) {
-                        return Ok(());
-                    }
-                    if is_ir_defined {
-                        // Under LLVM 21, decomposition functions may remain as IR-defined calls
-                        // rather than being fully inlined at this stage. Allow these calls to
-                        // pass through; their bodies are lowered by process_ir_defined_q_fns.
-                        return Ok(());
-                    }
-                    if is_passthrough {
-                        return passthrough_external_call(args);
-                    }
-                    if check_downstream_attribute(f, args.fn_name.as_str()) {
-                        return Ok(());
-                    }
-                    return Err(format!("Unsupported QIR QIS function: {}", args.fn_name));
-                }
-                name if name.starts_with("__quantum__rt__") => {
-                    if matches!(try_handle_rt_call(args)?, BuiltinCallHandling::Handled) {
-                        return Ok(());
-                    }
-                    if is_passthrough && !is_ir_defined {
-                        return passthrough_external_call(args);
-                    }
-                    if check_downstream_attribute(f, args.fn_name.as_str()) {
-                        return Ok(());
-                    }
-                    return Err(format!("Unsupported QIR RT function: {}", args.fn_name));
-                }
-                name if name.starts_with("___") => return handle_qtm_call(args),
-                _ => {}
-            }
-
-            // IR defined function calls
-            if is_ir_defined {
-                // INIT_QARRAY_FN is a frequently invoked helper for array initialization;
-                // skipping debug logs for it avoids excessive log noise while preserving
-                // useful debug information for other IR-defined functions.
-                if args.fn_name != INIT_QARRAY_FN {
-                    log::debug!("IR defined function `{}`: {}", args.fn_name, f.get_type());
-                }
-                if args.fn_name == "main" {
-                    return Err("IR defined function cannot be called `main`".to_string());
-                }
-                return Ok(());
-            }
-
-            if is_passthrough {
-                return passthrough_external_call(args);
-            }
-
-            if check_downstream_attribute(f, args.fn_name.as_str()) {
-                return Ok(());
-            }
-
-            log::error!("Unknown external function: {}", args.fn_name);
-            return Err(format!("Unsupported function: {}", args.fn_name));
-        }
-
+        let passthrough_calls = passthrough_calls_ref(args);
+        let is_passthrough = passthrough_calls.contains(args.fn_name.as_str());
+        let is_ir_defined = f.count_basic_blocks() > 0;
         match args.fn_name.as_str() {
             name if name.starts_with("__quantum__qis__") => {
                 if matches!(try_handle_qis_call(args)?, BuiltinCallHandling::Handled) {
                     return Ok(());
                 }
-                Err(format!("Unsupported QIR QIS function: {}", args.fn_name))
+                if is_ir_defined {
+                    // Under LLVM 21, decomposition functions may remain as IR-defined calls
+                    // rather than being fully inlined at this stage. Allow these calls to
+                    // pass through; their bodies are lowered by process_ir_defined_q_fns.
+                    return Ok(());
+                }
+                if is_passthrough {
+                    return crate::convert::validate_passthrough_name(&args.fn_name);
+                }
+                if check_downstream_attribute(f, args.fn_name.as_str()) {
+                    return Ok(());
+                }
+                return Err(format!("Unsupported QIR QIS function: {}", args.fn_name));
             }
             name if name.starts_with("__quantum__rt__") => {
                 if matches!(try_handle_rt_call(args)?, BuiltinCallHandling::Handled) {
                     return Ok(());
                 }
-                Err(format!("Unsupported QIR RT function: {}", args.fn_name))
+                if is_passthrough && !is_ir_defined {
+                    return crate::convert::validate_passthrough_name(&args.fn_name);
+                }
+                if check_downstream_attribute(f, args.fn_name.as_str()) {
+                    return Ok(());
+                }
+                return Err(format!("Unsupported QIR RT function: {}", args.fn_name));
             }
-            name if name.starts_with("___") => handle_qtm_call(args),
-            _ => {
-                log::error!("Unsupported function: {}", args.fn_name);
-                Err(format!("Unsupported function: {}", args.fn_name))
-            }
+            name if name.starts_with("___") => return handle_qtm_call(args),
+            _ => {}
         }
+
+        // IR defined function calls
+        if is_ir_defined {
+            // INIT_QARRAY_FN is a frequently invoked helper for array initialization;
+            // skipping debug logs for it avoids excessive log noise while preserving
+            // useful debug information for other IR-defined functions.
+            if args.fn_name != INIT_QARRAY_FN {
+                log::debug!("IR defined function `{}`: {}", args.fn_name, f.get_type());
+            }
+            if args.fn_name == "main" {
+                return Err("IR defined function cannot be called `main`".to_string());
+            }
+            return Ok(());
+        }
+
+        if is_passthrough {
+            return crate::convert::validate_passthrough_name(&args.fn_name);
+        }
+
+        if check_downstream_attribute(f, args.fn_name.as_str()) {
+            return Ok(());
+        }
+
+        log::error!("Unknown external function: {}", args.fn_name);
+        Err(format!("Unsupported function: {}", args.fn_name))
     }
 
     /// Returns `true` if `f` carries a `cudaq-fnid` or `wasm` attribute,
@@ -1545,20 +1528,6 @@ mod aux {
             return true;
         }
         false
-    }
-
-    fn passthrough_external_call(args: &ProcessCallArgs<'_>) -> Result<(), String> {
-        if is_reserved_passthrough_name(args.fn_name.as_str()) {
-            return Err(format!(
-                "Pass-through function `{}` uses a reserved converter output name",
-                args.fn_name
-            ));
-        }
-        log::debug!(
-            "Pass-through function `{}` found, leaving as-is for downstream processing",
-            args.fn_name
-        );
-        Ok(())
     }
 
     enum BuiltinCallHandling {
@@ -3478,11 +3447,7 @@ pub fn qir_to_qis_with_passthrough_calls(
         .map(ToOwned::to_owned)
         .collect();
     for name in &passthrough_calls {
-        if crate::convert::is_reserved_passthrough_name(name) {
-            return Err(format!(
-                "Pass-through function `{name}` uses a reserved converter output name"
-            ));
-        }
+        crate::convert::validate_passthrough_name(name)?;
         if module
             .get_function(name)
             .is_some_and(|function| function.count_basic_blocks() > 0)
@@ -7247,6 +7212,15 @@ attributes #0 = { "entry_point" "qir_profiles"="adaptive_profile" "output_labeli
     }
 
     #[test]
+    fn test_result_allocation_requires_dynamic_results_during_lowering() {
+        let name = "__quantum__rt__result_allocate";
+        assert_eq!(
+            crate::aux::result_capability_error(name, crate::aux::CapabilityFlags::default()),
+            Some(format!("{name} requires `dynamic_result_management=true`"))
+        );
+    }
+
+    #[test]
     fn test_validate_capability_usage_reports_called_rt_function_without_flag() {
         let ll_text = r#"
 define i64 @Entry_Point_Name() #0 {
@@ -7371,6 +7345,11 @@ attributes #0 = { "entry_point" "qir_profiles"="adaptive_profile" "output_labeli
             (
                 "wrong arity",
                 "declare void @__quantum__rt__qubit_release()",
+                "__quantum__rt__qubit_release",
+            ),
+            (
+                "wrong qubit param type",
+                "declare void @__quantum__rt__qubit_release(i64)",
                 "__quantum__rt__qubit_release",
             ),
             (
