@@ -4764,3 +4764,58 @@ fn helpers_reject_output_recording_and_initialization() {
         }
     }
 }
+
+#[test]
+fn branch_guards_preserve_the_condition_outcome() {
+    let context = Context::create();
+    let module = context
+        .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            b"define void @f(i1 %x) {
+        entry:
+          %cond = xor i1 %x, true
+          br i1 %cond, label %yes, label %no
+        yes: ret void
+        no: ret void
+        }",
+            "branch",
+        ))
+        .unwrap();
+    let blocks = module.get_function("f").unwrap().get_basic_blocks();
+    let [entry, yes, no] = <[_; 3]>::try_from(blocks).unwrap();
+    let condition = entry.get_first_instruction().unwrap();
+    assert_eq!(super::branch_guard(entry, yes), Some((condition, true)));
+    assert_eq!(super::branch_guard(entry, no), Some((condition, false)));
+}
+
+#[test]
+fn only_groups_with_a_measurement_free_path_need_guard_checks() {
+    let context = Context::create();
+    let module = context
+        .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            b"define void @f() {
+        entry: br label %measure
+        measure: br label %read
+        read: ret void
+        }",
+            "groups",
+        ))
+        .unwrap();
+    let blocks = module.get_function("f").unwrap().get_basic_blocks();
+    let [entry, measure, read] = <[_; 3]>::try_from(blocks).unwrap();
+    assert_eq!(
+        super::single_measurement_site(&HashSet::from([measure])),
+        Some(&measure)
+    );
+    assert_eq!(
+        super::single_measurement_site(&HashSet::from([entry, measure])),
+        None
+    );
+    let groups = [(vec![measure], [read].into()), (vec![], [read].into())];
+    let mut checked = Vec::new();
+    super::validate_grouped_measurement_paths(entry, groups.into_iter(), |_, sites, _| {
+        checked.push(sites.to_vec());
+        false
+    })
+    .unwrap();
+    assert_eq!(checked, [vec![]]);
+}

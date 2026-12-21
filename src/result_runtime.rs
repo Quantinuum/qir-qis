@@ -1813,6 +1813,16 @@ fn result_dominance_ranges(entry: BasicBlock<'_>) -> Option<HashMap<BasicBlock<'
     Some(ranges)
 }
 
+fn single_measurement_site<'a, 'ctx>(
+    sites: &'a HashSet<BasicBlock<'ctx>>,
+) -> Option<&'a BasicBlock<'ctx>> {
+    if sites.len() == 1 {
+        sites.iter().next()
+    } else {
+        None
+    }
+}
+
 /// Each path to a read or output must first measure the same result ID.
 fn validate_entry_result_measurements<'ctx>(
     entry: FunctionValue<'ctx>,
@@ -1837,9 +1847,7 @@ fn validate_entry_result_measurements<'ctx>(
     let mut uses_by_sites = HashMap::<Vec<_>, HashSet<_>>::new();
     for (id, uses) in early_uses {
         let sites = measurements.remove(&id).unwrap_or_default();
-        if sites.len() == 1
-            && let Some(site) = sites.iter().next()
-        {
+        if let Some(site) = single_measurement_site(&sites) {
             if *site == entry {
                 if uses.contains(site) {
                     return Err("Expected measurement handle".into());
@@ -1866,7 +1874,7 @@ fn validate_entry_result_measurements<'ctx>(
         sites.sort_unstable_by_key(BasicBlock::as_mut_ptr);
         uses_by_sites.entry(sites).or_default().extend(uses);
     }
-    validate_grouped_measurement_paths(entry, uses_by_sites.into_iter())
+    validate_grouped_measurement_paths(entry, uses_by_sites.into_iter(), has_unmeasured_path)
 }
 
 /// A conditional edge fixes the value of its SSA condition. Neither a
@@ -2061,6 +2069,11 @@ fn walk_unmeasured_paths<'ctx>(
 fn validate_grouped_measurement_paths<'ctx>(
     entry: BasicBlock<'ctx>,
     groups: impl Iterator<Item = (Vec<BasicBlock<'ctx>>, HashSet<BasicBlock<'ctx>>)>,
+    mut check_path: impl FnMut(
+        &GuardedCfg<'ctx>,
+        &[BasicBlock<'ctx>],
+        &HashSet<BasicBlock<'ctx>>,
+    ) -> bool,
 ) -> Result<(), String> {
     let mut groups = groups.peekable();
     if groups.peek().is_none() {
@@ -2135,7 +2148,7 @@ fn validate_grouped_measurement_paths<'ctx>(
                     GuardedCfg::from_predecessors(entry, std::mem::take(&mut reachable))
                 });
                 for (bit, (sites, uses)) in (0..u64::BITS).zip(&batch) {
-                    if mask & 1_u64.rotate_left(bit) != 0 && has_unmeasured_path(cfg, sites, uses) {
+                    if mask & 1_u64.rotate_left(bit) != 0 && check_path(cfg, sites, uses) {
                         return Err("Expected measurement handle".into());
                     }
                 }
